@@ -823,6 +823,7 @@ class Wrapper:
         self._quota_lock = asyncio.Lock()
         self._rotate_lock = asyncio.Lock()
         self._servers: tuple[float, dict] | None = None
+        self._heal_last: dict[str, float] = {}
 
     # -- account supply ---------------------------------------------------
 
@@ -889,14 +890,40 @@ class Wrapper:
 
     async def probe_account(self, account: Account) -> None:
         from foxyvpn import guardian
+        from foxyvpn.exceptions import FxaApiError
 
         access = ""
+        first_oauth_errno = 0
         for attempt in (1, 2):
             try:
                 if not access:
                     access = await asyncio.to_thread(self._access_token, account.token)
                 info = await asyncio.to_thread(guardian.fetch_proxy_pass,
                                                self.args.guardian, access)
+            except FxaApiError as exc:
+                # errno 110 = session token revoked.  FxA also emits spurious
+                # 110s under probe bursts, so demand two consecutive FRESH
+                # oauth-exchange 110s before writing off.  A Guardian-stage
+                # 110 means the cached access token died mid-flight: drop it
+                # and retry once with a fresh exchange instead.
+                if access:
+                    self._access_tokens.pop(account.token, None)
+                    access = ""
+                    if attempt == 1:
+                        await asyncio.sleep(1.0)
+                        continue
+                    log(f"  {account.email or account.token[:12]}: quota probe failed: {exc}")
+                    return
+                if attempt == 1:
+                    first_oauth_errno = exc.errno or 0
+                    await asyncio.sleep(1.5 if exc.errno == 110 else 1.0)
+                    continue
+                if exc.errno == 110 and first_oauth_errno == 110:
+                    self.store.set_account_state(account.token, "dead")
+                    log(f"  {account.email or account.token[:12]}: FxA session revoked (errno 110 twice), marked dead")
+                else:
+                    log(f"  {account.email or account.token[:12]}: quota probe failed: {exc}")
+                return
             except guardian.TokenInvalidError:
                 # The entitlement may have lapsed. Re-activate it and retry
                 # once before writing the account off.
@@ -949,6 +976,33 @@ class Wrapper:
             self.store.set_account_state(account.token, "assigned", uid)
         return [a.token for a in chosen]
 
+    async def heal_dead_assignments(self) -> None:
+        """Replace dead tokens inside instances that still hold live ones.
+        Fully-dead sets are left to check_rotations' rotate_tokens (full swap).
+        Cooldown per uid keeps a failing backend from churn-looping.
+        """
+        accounts = {a.token: a for a in self.store.accounts()}
+        for inst in list(self.instances.values()):
+            # unusable = dead, unknown, or no longer assigned to this instance
+            # (a failed swap or a successful quota probe can flip it to free)
+            dead = [t for t in inst.tokens
+                    if t not in accounts or accounts[t].state == "dead"
+                    or accounts[t].assigned_to != inst.uid]
+            alive = [t for t in inst.tokens if t not in dead]
+            if not dead or not alive:
+                continue
+            if time.time() - self._heal_last.get(inst.uid, 0) < 300:
+                continue
+            self._heal_last[inst.uid] = time.time()
+            # dead ones are already state=dead in the store; nothing to release
+            fresh = self.allocate_tokens(inst.uid, len(dead))
+            tokens = alive + fresh
+            log(f"  {inst.uid}: {len(dead)} dead token(s), healing with {len(fresh)} fresh")
+            internal = self.store.next_port("internal_port", INTERNAL_PORT_BASE)
+            if not await self.swap_backend(inst, tokens, internal):
+                for t in fresh:
+                    self.store.set_account_state(t, "free")
+
     def release_tokens(self, tokens: list[str]) -> None:
         for token in tokens:
             account = next((a for a in self.store.accounts() if a.token == token), None)
@@ -965,8 +1019,14 @@ class Wrapper:
 
     def write_pool_file(self, uid: str, tokens: list[str]) -> str:
         path = self.pool_file(uid)
+        # foxyvpn dies outright if the FIRST token fails the FxA oauth exchange
+        # (rotation only covers Guardian rejections, not FxA errno 110), so put
+        # probe-verified tokens (quota known) ahead of never-probed ones.
+        accounts = {a.token: a for a in self.store.accounts()}
+        ordered = sorted(tokens, key=lambda t: 0 if t in accounts
+                         and accounts[t].quota_max > 0 else 1)
         with open(path, "w", encoding="utf-8") as fh:
-            for token in tokens:
+            for token in ordered:
                 fh.write(token + "\n")
         os.chmod(path, 0o600)
         return path
@@ -1149,8 +1209,12 @@ class Wrapper:
                              if t in accounts), default=0)
                 limit = max((accounts[t].quota_max for t in inst.tokens
                              if t in accounts), default=0)
-                if limit and best < limit * ROTATE_QUOTA_FRACTION:
-                    log(f"  {inst.uid}: quota low ({best}/{limit}), rotating accounts")
+                any_alive = any(accounts[t].state == "assigned"
+                                and accounts[t].assigned_to == inst.uid
+                                for t in inst.tokens if t in accounts)
+                if not any_alive or (limit and best < limit * ROTATE_QUOTA_FRACTION):
+                    why = "all tokens dead" if not any_alive else f"quota low ({best}/{limit})"
+                    log(f"  {inst.uid}: {why}, rotating accounts")
                     await self.rotate_tokens(inst)
                     await asyncio.sleep(1.0)
 
@@ -1190,10 +1254,16 @@ class Wrapper:
         self.refresh_accounts()
         await self.probe_quota()
         self.kill_our_backends()
+        accounts = {a.token: a for a in self.store.accounts()}
         for inst in self.store.instances():
-            tokens = inst.tokens
-            if not tokens:
-                tokens = self.allocate_tokens(inst.uid, TOKENS_PER_INSTANCE)
+            # probe_quota above just marked revoked tokens dead; drop them
+            # from the restored set and top up with verified-free accounts
+            tokens = [t for t in inst.tokens
+                      if t in accounts and accounts[t].state == "assigned"
+                      and accounts[t].assigned_to == inst.uid]
+            missing = TOKENS_PER_INSTANCE - len(tokens)
+            if missing > 0:
+                tokens += self.allocate_tokens(inst.uid, missing)
             front = Front(self.args.bind_host, inst.public_port)
             await front.start()
             inst.front = front
@@ -1215,6 +1285,7 @@ class Wrapper:
                 self.refresh_accounts()
                 await self.probe_quota()
                 await self.supervise()
+                await self.heal_dead_assignments()
                 await self.check_rotations()
             except Exception as exc:  # noqa: BLE001
                 log(f"poll cycle failed: {exc}")
