@@ -819,7 +819,7 @@ class Wrapper:
         self.store = Store(args.db)
         self.instances: dict[str, Instance] = {}
         self.loop: asyncio.AbstractEventLoop | None = None
-        self._access_tokens: dict[str, tuple[str, float]] = {}
+        self._probe_stats: dict[str, int] = {}
         self._quota_lock = asyncio.Lock()
         self._rotate_lock = asyncio.Lock()
         self._servers: tuple[float, dict] | None = None
@@ -876,66 +876,61 @@ class Wrapper:
 
     # -- Guardian quota ----------------------------------------------------
 
-    def _access_token(self, session_token: str) -> str:
-        from foxyvpn import fxa
-
-        cached = self._access_tokens.get(session_token)
-        now = time.time()
-        if cached and cached[1] > now + 60:
-            return cached[0]
-        resp = fxa.oauth_token(session_token)
-        token = resp.access_token
-        self._access_tokens[session_token] = (token, now + max(60, resp.expires_in))
-        return token
-
     async def probe_account(self, account: Account) -> None:
-        from foxyvpn import guardian
+        from foxyvpn import fxa, guardian
         from foxyvpn.exceptions import FxaApiError
 
-        access = ""
-        first_oauth_errno = 0
+        def bump(key: str) -> None:
+            self._probe_stats[key] = self._probe_stats.get(key, 0) + 1
+
+        # Always a FRESH oauth exchange: a cached access token can outlive a
+        # server-side session revocation by up to 24h, and the Guardian-stage
+        # error then masks the revocation from the two-strike check below.
+        oauth_errnos: list[int] = []
         for attempt in (1, 2):
             try:
-                if not access:
-                    access = await asyncio.to_thread(self._access_token, account.token)
-                info = await asyncio.to_thread(guardian.fetch_proxy_pass,
-                                               self.args.guardian, access)
+                resp = await asyncio.to_thread(fxa.oauth_token, account.token)
             except FxaApiError as exc:
                 # errno 110 = session token revoked.  FxA also emits spurious
-                # 110s under probe bursts, so demand two consecutive FRESH
-                # oauth-exchange 110s before writing off.  A Guardian-stage
-                # 110 means the cached access token died mid-flight: drop it
-                # and retry once with a fresh exchange instead.
-                if access:
-                    self._access_tokens.pop(account.token, None)
-                    access = ""
-                    if attempt == 1:
-                        await asyncio.sleep(1.0)
-                        continue
-                    log(f"  {account.email or account.token[:12]}: quota probe failed: {exc}")
-                    return
+                # 110s under probe bursts, so demand two consecutive fresh
+                # oauth-exchange 110s before writing off.
+                oauth_errnos.append(exc.errno or 0)
+                bump(f"oauth_errno_{exc.errno}")
                 if attempt == 1:
-                    first_oauth_errno = exc.errno or 0
                     await asyncio.sleep(1.5 if exc.errno == 110 else 1.0)
                     continue
-                if exc.errno == 110 and first_oauth_errno == 110:
+                if oauth_errnos == [110, 110]:
                     self.store.set_account_state(account.token, "dead")
+                    bump("marked_dead")
                     log(f"  {account.email or account.token[:12]}: FxA session revoked (errno 110 twice), marked dead")
                 else:
+                    bump("oauth_transient")
                     log(f"  {account.email or account.token[:12]}: quota probe failed: {exc}")
                 return
+            except Exception as exc:  # noqa: BLE001
+                bump("oauth_error")
+                if attempt == 1:
+                    await asyncio.sleep(1.0)
+                    continue
+                log(f"  {account.email or account.token[:12]}: quota probe failed: {exc}")
+                return
+            try:
+                info = await asyncio.to_thread(guardian.fetch_proxy_pass,
+                                               self.args.guardian, resp.access_token)
             except guardian.TokenInvalidError:
                 # The entitlement may have lapsed. Re-activate it and retry
                 # once before writing the account off.
-                if attempt == 1 and access:
+                if attempt == 1:
                     with contextlib.suppress(Exception):
                         await asyncio.to_thread(guardian.activate_guardian,
-                                                self.args.guardian, access)
+                                                self.args.guardian, resp.access_token)
                     continue
                 self.store.set_account_state(account.token, "dead")
+                bump("marked_dead")
                 log(f"  {account.email or account.token[:12]}: rejected by Guardian")
                 return
             except Exception as exc:  # noqa: BLE001
+                bump("guardian_error")
                 if attempt == 1:
                     await asyncio.sleep(1.0)
                     continue
@@ -945,19 +940,27 @@ class Wrapper:
                 account.token,
                 int(info.quota_max or 0), int(info.quota_left or 0),
                 info.quota_reset or "")
+            bump("ok")
             return
 
     async def probe_quota(self) -> None:
         accounts = self.store.accounts()
         if not accounts:
             return
+        self._probe_stats = {}
         semaphore = asyncio.Semaphore(PROBE_CONCURRENCY)
 
         async def one(account: Account) -> None:
             async with semaphore:
                 await self.probe_account(account)
 
-        await asyncio.gather(*(one(a) for a in accounts))
+        results = await asyncio.gather(*(one(a) for a in accounts),
+                                       return_exceptions=True)
+        errs = [r for r in results if isinstance(r, BaseException)]
+        for r in errs[:3]:
+            log(f"probe task crashed: {r!r}")
+        log(f"probe cycle: {len(accounts)} accounts, stats={self._probe_stats}"
+            + (f", crashed={len(errs)}" if errs else ""))
 
     # -- allocation --------------------------------------------------------
 
@@ -1281,14 +1284,17 @@ class Wrapper:
     async def main_loop(self) -> None:
         while True:
             await asyncio.sleep(self.args.poll_interval)
-            try:
-                self.refresh_accounts()
-                await self.probe_quota()
-                await self.supervise()
-                await self.heal_dead_assignments()
-                await self.check_rotations()
-            except Exception as exc:  # noqa: BLE001
-                log(f"poll cycle failed: {exc}")
+            # Each stage is isolated: a crash in one must not skip the rest
+            # (a skipped heal/rotate leaves dead instances stuck forever).
+            for stage in (self.refresh_accounts, self.probe_quota,
+                          self.supervise, self.heal_dead_assignments,
+                          self.check_rotations):
+                try:
+                    r = stage()
+                    if asyncio.iscoroutine(r):
+                        await r
+                except Exception as exc:  # noqa: BLE001
+                    log(f"poll stage {stage.__name__} failed: {exc!r}")
 
     # -- HTTP ---------------------------------------------------------------
 
