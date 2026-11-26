@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""One-URL shell for the six proxy pools.
+"""One-URL shell for the five proxy pools.
 
 Serves the tab shell at /, reverse-proxies /p/<pool>/... to each configured
-upstream, and serves the VPNGate, Rayobyte and ipv.rent dashboards statically.
+upstream, and serves the VPNGate and Rayobyte dashboards statically.
 
 Security: upstream URLs are built by string concatenation (never urljoin), the
 stripped path is validated against traversal/protocol-relative forms, only an
@@ -22,7 +22,6 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.environ.get("PPC_CONFIG", os.path.join(BASE, "config.json"))
 VG_UI = os.path.join(os.path.dirname(BASE), "shared-mihomo", "webui", "ui.html")
 RAY_UI = os.path.join(BASE, "ray.html")
-IPV_UI = os.path.join(BASE, "ipv.html")
 
 FORWARD_REQ_HEADERS = {"Accept", "Accept-Language", "Content-Type", "Content-Length",
                        "Cache-Control", "If-None-Match", "If-Modified-Since"}
@@ -206,16 +205,6 @@ class Handler(BaseHTTPRequestHandler):
             # /p/ray/api/*
             if rest.startswith("api/"):
                 return self._proxy(cfg, "ray", rest[len("api/"):], parsed.query, method)
-            return self._send(404, "not found")
-        if path == "/p/ipv" or path.startswith("/p/ipv/"):
-            rest = path[len("/p/ipv/"):]
-            if rest.startswith("/"):
-                return self._send(400, "bad path")
-            if rest == "" or rest == "index.html":
-                return self._static_ui(IPV_UI, rest, "ipv.rent")
-            # /p/ipv/api/*
-            if rest.startswith("api/"):
-                return self._proxy(cfg, "ipv", rest[len("api/"):], parsed.query, method)
             return self._send(404, "not found")
         if path.startswith("/p/"):
             parts = path[len("/p/"):].split("/", 1)
