@@ -29,6 +29,11 @@
       "_about": "The Rayobyte dashboard is served statically at /p/ray/ by this server; /p/ray/api/* proxies to raypool_svc.py.",
       "label": "Rayobyte",
       "upstream": "http://127.0.0.1:8096"
+    },
+    "ipv": {
+      "_about": "The ipv.rent dashboard is served statically at /p/ipv/ by this server; /p/ipv/api/* proxies to ipvpool.py.",
+      "label": "ipv.rent",
+      "upstream": "http://127.0.0.1:8097"
     }
 }
 }

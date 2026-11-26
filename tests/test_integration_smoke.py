@@ -77,6 +77,7 @@ class IntegrationSmokeTest(unittest.TestCase):
                 "vg": {"label": "VPNGate", "upstream": "http://127.0.0.1:%d" % cls.reg.server_address[1],
                        "controller": "http://127.0.0.1:1"},
                 "ray": {"label": "Rayobyte", "upstream": "http://127.0.0.1:%d" % cls.reg.server_address[1]},
+                "ipv": {"label": "ipv.rent", "upstream": "http://127.0.0.1:%d" % cls.reg.server_address[1]},
             },
         }
         fd, cls.cfg_path = tempfile.mkstemp(suffix=".json")
@@ -121,10 +122,18 @@ class IntegrationSmokeTest(unittest.TestCase):
             page.on("pageerror", lambda e: errors.append(str(e)))
             page.goto(self.url, wait_until="domcontentloaded")
             page.wait_for_selector("nav button")
-            self.assertEqual(page.locator("nav button").count(), 5)
+            self.assertEqual(page.locator("nav button").count(), 6)
             labels = page.locator("nav button").all_text_contents()
             self.assertEqual([t.strip() for t in labels],
-                             ["FoxyVPN", "URnetwork", "Windscribe", "VPNGate", "Rayobyte"])
+                             ["FoxyVPN", "URnetwork", "Windscribe", "VPNGate", "Rayobyte",
+                              "ipv.rent"])
+            frame = page.frame_locator("#frame")
+            # ipv.rent tab: the shipped dashboard renders from /status.
+            page.locator("nav button[data-pool='ipv']").click()
+            page.wait_for_timeout(400)
+            frame.locator(".card, .empty").first.wait_for(timeout=5000)
+            self.assertIn("尚無節點", frame.locator("body").inner_text())
+            self.assertEqual(frame.locator("select").count(), 0)
             # Switch to the VPNGate tab and verify the real shipped UI renders.
             page.locator("nav button[data-pool='vg']").click()
             page.wait_for_timeout(400)
