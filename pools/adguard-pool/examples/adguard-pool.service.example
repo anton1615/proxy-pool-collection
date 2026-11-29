@@ -1,0 +1,17 @@
+[Unit]
+Description=AdGuard proxy pool
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The ledger is root-owned 0600; a group-readable copy works too.
+User=root
+WorkingDirectory=/opt/adguard-pool
+EnvironmentFile=/opt/adguard-pool/config.env
+ExecStart=/usr/bin/python3 /opt/adguard-pool/adguardpool.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
