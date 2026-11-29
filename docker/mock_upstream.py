@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""One stdlib HTTP mock standing in for all four pool upstreams in the demo stack.
+"""One stdlib HTTP mock standing in for all six pool upstreams in the demo stack.
 
 The shell (webui/server.py) proxies the configured host:port verbatim, so the
 container config points every pool and the VPNGate controller at this single
 port. This process returns the JSON shapes the VPNGate dashboard aggregates and
-a small HTML body for the three upstream UI_HTML tabs. No real state, no creds.
+a small HTML body for the upstreams that serve their own dashboard. No real state, no creds.
 
 Usage: python3 docker/mock_upstream.py [port]   (default 8080)
 """

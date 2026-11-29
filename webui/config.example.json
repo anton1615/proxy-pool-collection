@@ -29,6 +29,11 @@
       "_about": "The Rayobyte dashboard is served statically at /p/ray/ by this server; /p/ray/api/* proxies to raypool_svc.py.",
       "label": "Rayobyte",
       "upstream": "http://127.0.0.1:8096"
+    },
+    "adguard": {
+      "_about": "The AdGuard dashboard is served by the pool itself at /p/adguard/; /p/adguard/* proxies to adguardpool.py.",
+      "label": "AdGuard",
+      "upstream": "http://127.0.0.1:8098"
     }
 }
 }

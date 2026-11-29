@@ -1,10 +1,10 @@
 # 🗂 proxy-pool-collection
 
-**Five self-hosted proxy pools, one URL.** `proxy-pool-collection` wraps
-five existing, separate services — [foxyvpn-pool][foxy], [urn-pool][urn],
-[windscribe-pool][windscribe], a first-party shared-mihomo VPNGate pool, and a
-Rayobyte quota pool — behind a single stdlib **reverse proxy** and one web
-page: a left sidebar switches pools with no page reload, and each pool keeps
+**Six self-hosted proxy pools, one URL.** `proxy-pool-collection` wraps
+six separate services — [foxyvpn-pool][foxy], [urn-pool][urn],
+[windscribe-pool][windscribe], a first-party shared-mihomo VPNGate pool, a
+Rayobyte quota pool, and a first-party AdGuard account pool — behind a single
+stdlib **reverse proxy** and one web page: a left sidebar switches pools with no page reload, and each pool keeps
 its own dashboard (unchanged UI) inside the same tab.
 
 <p align="center">
@@ -28,9 +28,12 @@ extended with a first-party reverse proxy and a first-party VPNGate dashboard.
 
 ## ✨ Highlights
 
-- 🖥 **One page, five pools** — FoxyVPN, URnetwork, Windscribe, VPNGate and
-  Rayobyte behind a single URL with a left sidebar; each tab is its own
-  dashboard, byte-identical upstream where a `UI_HTML` exists
+- 🖥 **One page, six pools** — FoxyVPN, URnetwork, Windscribe, VPNGate,
+  Rayobyte and AdGuard behind a single URL with a left sidebar; each tab is its
+  own dashboard, byte-identical upstream where a `UI_HTML` exists
+- 🔋 **AdGuard quota self-management** — the ledger `adguard_register`
+  produces becomes per-client ports: one account per port, metered locally,
+  swapped before the monthly allowance runs dry without changing the port
 - 🔁 **VPNGate is a first-party pool, not scraped wrappers** — mihomo
   `mixed` listeners, `register.py` (`/register` `/rotate` `/node` `/status`),
   a provider generator filtering the official VPNGate node lists, an official-only
@@ -57,7 +60,7 @@ and a reproducible, credential-free repository describing them all.
 
 | Concern | Separate dashboards | Proxy Pool Collection |
 |---|---|---|
-| One status page | Visit 3–5 URLs, remember 5 tokens | One page, one URL, five sidebar tabs |
+| One status page | Visit 3–6 URLs, remember 6 tokens | One page, one URL, six sidebar tabs |
 | Fresh clone reproduces | Five separate services, differing deploy docs | One clone, all five pools versioned together |
 | VPNGate dashboard | None upstream (first-party only) | Card dashboard with Rotate, matches the family |
 | Credentials in repo | Each pool's README says "bring your own" | Every live value externalized; a scanner proves it |
@@ -79,6 +82,8 @@ flowchart LR
   V -->|/p/vg/api/*| R[register.py :8095]
   S -->|/p/ray/* static| Y[Rayobyte ui.html · read-only cards]
   Y -->|/p/ray/api/*| RP[raypool_svc.py :8096]
+  S -->|/p/adguard/*| G2[adguardpool.py :8098 · own UI_HTML]
+  G2 -->|ledger| AL[(adguard accounts.jsonl)]
   R --> C[mihomo external-controller :7910]
   H[vpngate-hub · official sources] --> J[(publish/hub-nodes.json)]
   J --> G[gen-provider.py · clean filter]
@@ -105,6 +110,7 @@ Two layers, both self-contained:
 | 🐋 Windscribe | `pools/windscribe-pool/` (subtree, pinned) | upstream embedded `UI_HTML` |
 | 🌐 VPNGate | `shared-mihomo/` (first-party) | `shared-mihomo/webui/ui.html` |
 | 🛰️ Rayobyte | host `ray-pool` (external API) | `webui/ray.html` (first-party, read-only) |
+| 🔋 AdGuard | `pools/adguard-pool/` (first-party) | pool's own `UI_HTML` |
 
 Three upstream pools are vendored **byte-identical** as git subtrees pinned to
 SHAs pinned in each subtree. The rewind point for every
@@ -181,6 +187,8 @@ in the same style.
 - 🌐 VPNGate — cards with ports, exit node, alive badge, **Rotate** button
 - 🛰️ Rayobyte — read-only quota cards: accounts, live endpoints, remaining MB,
   client ports/nodes
+- 🔋 AdGuard — cards with ports, masked account, quota used and left, node,
+  status and a single **Rotate** button
 
 The screenshot at the top of this file is a live Windscribe tab.
 
@@ -243,7 +251,8 @@ See `shared-mihomo/api/register.service.example` for the systemd unit.
 ├── pools/
 │   ├── foxyvpn-pool/           # subtree · pinned · upstream untouched
 │   ├── urn-pool/              # subtree · pinned · upstream untouched
-│   └── windscribe-pool/        # subtree · pinned · upstream untouched
+│   ├── windscribe-pool/       # subtree · pinned · upstream untouched
+│   └── adguard-pool/          # first-party · ledger → per-client ports
 ├── (local only, not tracked)
 │   └── windscribe-host-webui/  # deployed Windscribe UI snapshot
 ├── shared-mihomo/             # first-party, sanitized

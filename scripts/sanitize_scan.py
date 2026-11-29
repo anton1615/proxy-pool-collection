@@ -20,6 +20,8 @@ import re
 import sys
 
 FIRST_PARTY_TOP = {"webui", "shared-mihomo", "windscribe-host-webui", "scripts", "docker"}
+# 放在 pools/ 底下、但屬於本 repo 自己的池；其餘 pools/* 仍視為 vendored
+FIRST_PARTY_POOLS = {"pools/adguard-pool/"}
 FIRST_PARTY_FILES = {"README.md", "LICENSE", ".gitignore"}
 SKIP_TOP = {"docs", "tests", "graphify-out"}  # generated graph artifact; never shipped
 SKIP_FILES = {"sanitize_scan.py"}
@@ -48,6 +50,8 @@ UPSTREAM_ALLOWLIST = re.compile(
 
 
 def is_first_party(rel):
+    if any(rel.startswith(prefix) for prefix in FIRST_PARTY_POOLS):
+        return True
     if rel.startswith(VENDOR_PREFIX):
         return False
     parts = rel.split(os.sep)

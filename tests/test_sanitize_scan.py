@@ -63,5 +63,21 @@ class SanitizeScanTest(unittest.TestCase):
             self.assertTrue(any(h[0].startswith("docker" + os.sep) for h in hits),
                             "an upstream literal under first-party docker/ must be flagged")
 
+    def test_adguard_pool_is_first_party_despite_the_vendored_prefix(self):
+        # pools/ is vendored, but pools/adguard-pool/ is this repo's own code, so
+        # a credential-shaped literal there must be flagged rather than allowlisted.
+        with tempfile.TemporaryDirectory() as root:
+            owned = os.path.join(root, "pools", "adguard-pool")
+            other = os.path.join(root, "pools", "urn-pool")
+            os.makedirs(owned)
+            os.makedirs(other)
+            with open(os.path.join(owned, "adguardpool.py"), "w") as f:
+                f.write("HOST = '100.74.1.2'\n")
+            hits = sanitize_scan.scan(root)
+            self.assertTrue(any(h[0].startswith(os.path.join("pools", "adguard-pool"))
+                                and h[2] == "private-ip" for h in hits),
+                            "a private literal in the first-party pool must be flagged")
+
+
 if __name__ == "__main__":
     unittest.main()

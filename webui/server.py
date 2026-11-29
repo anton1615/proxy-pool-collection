@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-URL shell for the five proxy pools.
+"""One-URL shell for the six proxy pools.
 
 Serves the tab shell at /, reverse-proxies /p/<pool>/... to each configured
 upstream, and serves the VPNGate and Rayobyte dashboards statically.
