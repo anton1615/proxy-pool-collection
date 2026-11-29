@@ -127,6 +127,10 @@ class IntegrationSmokeTest(unittest.TestCase):
             self.assertEqual([t.strip() for t in labels],
                              ["FoxyVPN", "URnetwork", "Windscribe", "VPNGate", "Rayobyte",
                               "AdGuard"])
+            # The sixth tab must actually route, not just exist in the nav.
+            page.locator("nav button[data-pool='adguard']").click()
+            page.wait_for_timeout(400)
+            self.assertEqual(page.locator("#frame").get_attribute("src"), "/p/adguard/")
             # Switch to the VPNGate tab and verify the real shipped UI renders.
             page.locator("nav button[data-pool='vg']").click()
             page.wait_for_timeout(400)

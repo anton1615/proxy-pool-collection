@@ -64,8 +64,6 @@ class SanitizeScanTest(unittest.TestCase):
                             "an upstream literal under first-party docker/ must be flagged")
 
     def test_adguard_pool_is_first_party_despite_the_vendored_prefix(self):
-        # pools/ is vendored, but pools/adguard-pool/ is this repo's own code, so
-        # a credential-shaped literal there must be flagged rather than allowlisted.
         with tempfile.TemporaryDirectory() as root:
             owned = os.path.join(root, "pools", "adguard-pool")
             other = os.path.join(root, "pools", "urn-pool")

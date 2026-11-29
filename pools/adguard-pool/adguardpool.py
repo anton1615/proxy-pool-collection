@@ -24,6 +24,7 @@ import base64
 import json
 import os
 import random
+import re
 import select
 import socket
 import ssl
@@ -47,6 +48,9 @@ POLL = int(os.environ.get("AG_POLL", "120"))
 IDLE = float(os.environ.get("AG_IDLE", "120"))
 NODE_TIMEOUT = float(os.environ.get("AG_NODE_TIMEOUT", "15"))
 BYTES_PER_GB = 1024 ** 3
+METER_FLUSH = int(os.environ.get("AG_METER_FLUSH", str(256 * 1024)))
+UID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+MAX_HEAD = 32768
 
 TLS = ssl.create_default_context()
 TLS.check_hostname = False
@@ -205,7 +209,6 @@ def month_key(when=None):
 
 
 def mask_email(email):
-    """Dashboard view: keep the domain, hide the local part."""
     local, _, domain = (email or "").partition("@")
     if not domain:
         return email[:2] + "***" if email else ""
@@ -224,7 +227,7 @@ class NodeFailure(Exception):
     """節點連不上或不是 200：換一顆節點再說。"""
 
 
-def parse_row(row, seen=None):
+def parse_row(row):
     """ledger 一行 -> Account；不合格回 (None, 原因)。"""
     if not isinstance(row, dict):
         return None, "not an object"
@@ -244,14 +247,12 @@ def parse_row(row, seen=None):
         return None, "missing quota"
     if cap_gb <= 0:
         return None, "no quota left"
-    if seen is not None and email in seen:
-        return None, "duplicate email"
     return {"email": email, "user": user, "secret": secret,
             "address": str(node["address"]), "sni": str(node["sni"]),
             "cap": int(cap_gb * BYTES_PER_GB)}, None
 
 
-def parse_ledger(text, seen=None):
+def parse_ledger(text):
     """回 (rows, skipped)；壞行跳過並記下來，不讓整個檔案失效。"""
     rows, skipped = [], []
     for number, line in enumerate(text.splitlines(), 1):
@@ -263,21 +264,23 @@ def parse_ledger(text, seen=None):
         except ValueError:
             skipped.append({"line": number, "reason": "not json"})
             continue
-        row, why = parse_row(raw, seen)
+        row, why = parse_row(raw)
         if row is None:
             skipped.append({"line": number, "reason": why})
             continue
         rows.append(row)
-        if seen is not None:
-            seen.add(row["email"])
     return rows, skipped
 
 
 def load_node_table(path):
     rows = []
-    if not path or not os.path.exists(path):
+    if not path:
         return rows
-    with open(path, encoding="utf-8") as handle:
+    try:
+        handle = open(path, encoding="utf-8")
+    except OSError:
+        return rows
+    with handle:
         for line in handle:
             line = line.strip()
             if not line or "|" not in line:
@@ -285,6 +288,16 @@ def load_node_table(path):
             address, sni = line.split("|", 1)
             rows.append({"address": address.strip(), "sni": sni.strip()})
     return rows
+
+
+def recv_exact(sock, count):
+    data = b""
+    while len(data) < count:
+        chunk = sock.recv(count - len(data))
+        if not chunk:
+            raise OSError("closed mid-frame")
+        data += chunk
+    return data
 
 
 def dial_node(account, node, target, timeout=NODE_TIMEOUT):
@@ -313,6 +326,7 @@ def dial_node(account, node, target, timeout=NODE_TIMEOUT):
         raise NodeFailure("connect: %s" % exc)
     line = head.split(b"\r\n", 1)[0]
     if b" 200 " in line:
+        sock.settimeout(None)  # handshake 的期限不能跟著搬資料
         return sock
     sock.close()
     status = line.decode("latin1", "replace")
@@ -322,7 +336,6 @@ def dial_node(account, node, target, timeout=NODE_TIMEOUT):
 
 
 class Relay:
-    """一個客戶端 port：終結交握，記下當下的帳號與節點，然後搬位元組。"""
 
     def __init__(self, pool, uid, port):
         self.pool = pool
@@ -365,8 +378,12 @@ class Relay:
                 client, _ = self.srv.accept()
             except socket.timeout:
                 continue
-            except OSError:
-                return
+            except OSError as exc:
+                if self.stop.is_set():
+                    return
+                log("accept %s: %r" % (self.uid, exc))  # EMFILE 之類不該讓 port 卡死
+                time.sleep(0.5)
+                continue
             threading.Thread(target=self._serve, args=(client,),
                              daemon=True).start()
 
@@ -375,6 +392,11 @@ class Relay:
         if not entry:
             return
         for sock in entry["socks"]:
+            try:
+                # shutdown 才會讓對面收到 EOF；只 close 有機會讓它掛著等下一個位元組
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 sock.close()
             except OSError:
@@ -390,29 +412,27 @@ class Relay:
                     self._drop(conn_id)
 
     def _open_target(self, client):
-        """回 (target, socks5)；socks5 決定回覆格式。"""
         first = client.recv(1)
         if not first:
             raise OSError("client closed")
         if first == b"\x05":
-            count = client.recv(1)
-            if not count:
-                raise OSError("client closed")
-            client.recv(ord(count))
+            count = recv_exact(client, 1)
+            recv_exact(client, ord(count))
             client.sendall(b"\x05\x00")
-            req = client.recv(4)
-            if len(req) < 4 or req[1] != 1:
+            req = recv_exact(client, 4)
+            if req[1] != 1:
                 client.sendall(b"\x05\x07\x00\x01" + b"\x00" * 6)
                 raise OSError("only CONNECT")
             kind = req[3]
             if kind == 1:
-                host = socket.inet_ntoa(client.recv(4))
+                host = socket.inet_ntoa(recv_exact(client, 4))
             elif kind == 3:
-                size = client.recv(1)
-                host = client.recv(ord(size)).decode("latin1")
+                host = recv_exact(client, ord(recv_exact(client, 1))).decode("latin1")
             else:
-                host = socket.inet_ntop(socket.AF_INET6, client.recv(16))
-            port = struct.unpack("!H", client.recv(2))[0]
+                host = socket.inet_ntop(socket.AF_INET6, recv_exact(client, 16))
+            port = struct.unpack("!H", recv_exact(client, 2))[0]
+            if not host or any(ch in host for ch in "\r\n \t"):
+                raise OSError("bad host")  # host 會進 CONNECT 行，不能帶控制字元
             return "%s:%d" % (host, port), True
         head = first
         while b"\r\n\r\n" not in head:
@@ -420,6 +440,8 @@ class Relay:
             if not chunk:
                 raise OSError("client closed")
             head += chunk
+            if len(head) > MAX_HEAD:
+                raise OSError("header too large")
         line = head.split(b"\r\n", 1)[0].decode("latin1")
         method, target = line.split(" ")[0:2]
         if method.upper() != "CONNECT" or ":" not in target:
@@ -429,6 +451,7 @@ class Relay:
     def _serve(self, client):
         conn_id = id(client)
         upstream = None
+        socks5 = False
         try:
             client.settimeout(60)
             target, socks5 = self._open_target(client)
@@ -436,17 +459,25 @@ class Relay:
             account, node = self.pool.current(self.uid)
             if account is None:
                 raise OSError("no account")
-            try:
-                upstream = self.pool.dial(account, node, target)
-            except AccountDead as exc:
-                self.pool.mark_dead(account, str(exc))
-                account, node = self.pool.swap(self.uid, "dead")
-                if account is None:
-                    raise OSError("no spare account")
-                upstream = self.pool.dial(account, node, target)
-            except NodeFailure as exc:
-                self.pool.note_node_failure(account, node, str(exc))
-                raise
+            for _ in range(3):
+                try:
+                    upstream = self.pool.dial(account, node, target)
+                    self.pool.note_node_ok(account, node)
+                    break
+                except AccountDead as exc:
+                    self.pool.mark_dead(account, str(exc))
+                    account, node = self.pool.swap(self.uid, "dead")
+                    if account is None:
+                        raise OSError("no spare account")
+                except NodeFailure as exc:
+                    self.pool.note_node_failure(account, node, str(exc))
+                    nxt = self.pool.next_node(exclude=[node.get("address")])
+                    if nxt is None:
+                        raise
+                    node = nxt
+                    self.pool.set_node(self.uid, node)
+            if upstream is None:
+                raise OSError("no usable account or node")
             if socks5:
                 client.sendall(b"\x05\x00\x00\x01" + socket.inet_aton("0.0.0.0")
                                + struct.pack("!H", 0))
@@ -458,11 +489,15 @@ class Relay:
                                        "last_up": time.time(),
                                        "last_down": time.time()}
             self._pipe(client, upstream, conn_id)
-        except Exception:
+        except Exception as exc:
+            if upstream is None:
+                log("relay %s refused: %r" % (self.uid, exc))
             if client and upstream is None:
                 try:
                     if client.fileno() >= 0:
-                        client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                        # SOCKS client 收到的是 SOCKS 失敗碼，不是一段 HTTP
+                        client.sendall(b"\x05\x05\x00\x01" + b"\x00" * 6 if socks5
+                                       else b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
                 except OSError:
                     pass
         finally:
@@ -482,27 +517,36 @@ class Relay:
 
     def _pipe(self, client, upstream, conn_id):
         socks = [client, upstream]
-        while True:
-            readable, _, broken = select.select(socks, [], socks, IDLE)
-            if broken or not readable:
-                return
-            for sock in readable:
-                other = upstream if sock is client else client
-                try:
-                    data = sock.recv(65536)
-                except OSError:
+        pending = 0  # 每 chunk 都抓全域鎖會讓所有 relay 排隊，累積後整批記
+        email = (self.conns.get(conn_id) or {}).get("email", "")
+        try:
+            while True:
+                readable, _, broken = select.select(socks, [], socks, IDLE)
+                if broken or not readable:
                     return
-                if not data:
-                    return
-                try:
-                    other.sendall(data)
-                except OSError:
-                    return
-                entry = self.conns.get(conn_id)
-                if entry is None:
-                    return
-                entry["last_up" if sock is client else "last_down"] = time.time()
-                self.pool.add_bytes(entry["email"], len(data))
+                for sock in readable:
+                    other = upstream if sock is client else client
+                    try:
+                        data = sock.recv(65536)
+                    except OSError:
+                        return
+                    if not data:
+                        return
+                    try:
+                        other.sendall(data)
+                    except OSError:
+                        return
+                    entry = self.conns.get(conn_id)
+                    if entry is None:
+                        return
+                    entry["last_up" if sock is client else "last_down"] = time.time()
+                    pending += len(data)
+                    if pending >= METER_FLUSH:
+                        self.pool.add_bytes(email, pending)
+                        pending = 0
+        finally:
+            if pending and email:  # 收線前把不滿一批的尾數記掉
+                self.pool.add_bytes(email, pending)
 
 
 class Pool:
@@ -519,7 +563,7 @@ class Pool:
         self.nodes = []
         self.clients = {}
         self.relays = {}
-        self.failures = {}
+        self.failures = {}  # (email, node address) -> 連續失敗次數
         self.next_port = front_base
         self.month = month_key()
         self._signature = None
@@ -527,6 +571,7 @@ class Pool:
 
     # -- 狀態 --------------------------------------------------------
     def load(self):
+        os.makedirs(os.path.dirname(os.path.abspath(self.state_path)), exist_ok=True)
         try:
             with open(self.state_path, encoding="utf-8") as handle:
                 data = json.load(handle)
@@ -565,8 +610,6 @@ class Pool:
                                   "history": c["history"]}
                             for uid, c in self.clients.items()},
             }
-            directory = os.path.dirname(os.path.abspath(self.state_path))
-            os.makedirs(directory, exist_ok=True)
             temporary = self.state_path + ".tmp"
             with open(temporary, "w", encoding="utf-8") as handle:
                 json.dump(data, handle, ensure_ascii=False, indent=1, sort_keys=True)
@@ -642,9 +685,9 @@ class Pool:
             self.month = now
             for account in self.accounts.values():
                 account["used"] = 0
-                if account["state"] == "exhausted":
+                # 還綁著活客戶端的帳號不能變 free，否則會被第二個客戶端配走
+                if account["state"] == "exhausted" and not account["bound_uid"]:
                     account["state"] = "free"
-                    account["bound_uid"] = ""
             self.save()
         log("month rolled to %s: allowances reset" % now)
         return True
@@ -654,20 +697,30 @@ class Pool:
     def _left(account):
         return max(0, account["cap"] - account["used"])
 
-    def _take_account(self):
+    def _free_account(self):
         for account in self.accounts.values():
             if account["state"] == "free":
                 return account
         return None
 
+    def note_node_ok(self, account, node):
+        with self.lock:
+            self.failures.pop((account["email"], node.get("address")), None)
+
     def note_node_failure(self, account, node, detail):
-        key = account["email"]
+        """失敗只說明這顆節點有問題。同一帳號在兩顆不同節點都失敗才判它死；
+        只有一顆節點時，連續兩次失敗就是沒有別的選擇，也判死。"""
+        key = (account["email"], node.get("address"))
         with self.lock:
             self.failures[key] = self.failures.get(key, 0) + 1
-            count = self.failures[key]
-        log("node failure %s via %s: %s" % (key, node.get("address"), detail[:120]))
-        if len(self.nodes) < 2 and count >= 2:
-            self.mark_dead(account, "no other node to retry")
+            tried = {addr for (email, addr) in self.failures
+                     if email == account["email"]}
+            total = sum(count for (email, addr), count in self.failures.items()
+                        if email == account["email"])
+        log("node failure %s via %s: %s" % (mask_email(account["email"]),
+                                            node.get("address"), detail[:120]))
+        if len(tried) >= 2 or (len(self.nodes) < 2 and total >= 2):
+            self.mark_dead(account, "no usable node left")
 
     def mark_dead(self, account, detail=""):
         with self.lock:
@@ -677,26 +730,45 @@ class Pool:
             row["state"] = "dead"
             row["bound_uid"] = ""
             self.save()
-        log("account dead %s: %s" % (account["email"], detail[:120]))
+        log("account dead %s: %s" % (mask_email(account["email"]), detail[:120]))
         return True
 
+    @staticmethod
+    def _spent(account):
+        return account["used"] >= account["cap"] * QUOTA_SOFT
+
     def add_bytes(self, email, count):
+        uid = ""
         with self.lock:
             account = self.accounts.get(email)
             if account is None:
                 return
             account["used"] += count
-            spent = account["used"] >= account["cap"] * QUOTA_SOFT
-            uid = account.get("bound_uid")
-            if spent and account["state"] == "bound" and uid:
-                self.swap(uid, "quota")
+            if account["state"] == "bound":
+                if account["used"] >= account["cap"]:
+                    account["state"] = "exhausted"  # 用完就別再服務
+                    account["bound_uid"] = ""
+                elif self._spent(account):
+                    uid = account.get("bound_uid") or ""
+        # save() 會寫整個狀態檔，swap 也在裡面；放到鎖外用同樣的鎖排隊
+        if uid:
+            self.swap(uid, "quota")
 
     # -- 節點與客戶端 ------------------------------------------------
     def _pick_node(self, exclude=()):
         pool = [n for n in self.nodes if n["address"] not in exclude]
-        if not pool:
-            pool = list(self.nodes)
         return random.choice(pool) if pool else None
+
+    def next_node(self, exclude=()):
+        """一定有結果的挑法：只給 register 用，rotate 要的是「沒有就說沒有」。"""
+        return self._pick_node(exclude) or (random.choice(self.nodes) if self.nodes else None)
+
+    def set_node(self, uid, node):
+        with self.lock:
+            client = self.clients.get(uid)
+            if client is not None:
+                client["node"] = node
+                self.save()
 
     def current(self, uid):
         with self.lock:
@@ -706,6 +778,8 @@ class Pool:
             account = self.accounts.get(client["email"])
             if account is None or not account["address"]:
                 return None, client["node"]
+            if account["state"] in ("exhausted", "dead") and not self._free_account():
+                return None, client["node"]  # R9：額度沒了又沒備援，port 就回 502
             node = client["node"] or {"address": account["address"],
                                      "sni": account["sni"]}
             return account, node
@@ -717,9 +791,9 @@ class Pool:
             if client is None:
                 return None, None
             old = self.accounts.get(client["email"])
-            fresh = self._take_account()
+            fresh = self._free_account()
             if fresh is None:
-                return old, client.get("node")
+                return None, client.get("node")
             if old is not None:
                 if reason == "quota":
                     old["state"] = "exhausted"
@@ -734,22 +808,37 @@ class Pool:
                                          "sni": fresh["sni"]}
             client["node"] = node
             self.save()
-        log("swap %s (%s) -> %s" % (uid, reason, fresh["email"]))
+        log("swap %s (%s) -> %s" % (uid, reason, mask_email(fresh["email"])))
         return fresh, node
 
     def register(self, uid):
         with self.lock:
             client = self.clients.get(uid)
-            if client and uid in self.relays:
+            if client:
+                if uid not in self.relays:  # restore 時 port 被占走過，重開
+                    try:
+                        self.relays[uid] = Relay(self, uid, client["port"]).start()
+                    except OSError as exc:
+                        log("register %s: cannot rebind port %d: %r"
+                            % (uid, client["port"], exc))
+                        return {"ok": False, "error": "port %d unavailable"
+                                % client["port"]}, 503
                 return self._client_json(uid), 200
-            account = self._take_account()
+            if len(self.nodes) < 2:
+                return {"ok": False,
+                        "error": "node shortage: %d node(s) known, need 2"
+                                 % len(self.nodes)}, 503
+            account = self._free_account()
             if account is None:
                 return {"ok": False, "error": "no unused account left",
                         "accounts": self._accounts_json()}, 503
-            node = self._pick_node()
+            node = self.next_node()
             if node is None:
                 return {"ok": False, "error": "no node known; seed a node table"}, 503
-            relay = Relay(self, uid, self.next_port).start()
+            try:
+                relay = Relay(self, uid, self.next_port).start()
+            except OSError as exc:
+                return {"ok": False, "error": "cannot bind port: %r" % (exc,)}, 503
             self.next_port = max(self.next_port, relay.port) + 1
             port = relay.port
             self.relays[uid] = relay
@@ -758,7 +847,7 @@ class Pool:
             self.clients[uid] = {"uid": uid, "port": port, "email": account["email"],
                                  "node": node, "previous": "", "history": []}
             self.save()
-        log("register %s -> port %d account %s" % (uid, port, account["email"]))
+        log("register %s -> port %d account %s" % (uid, port, mask_email(account["email"])))
         return self._client_json(uid), 200
 
     def rotate(self, uid):
@@ -772,9 +861,9 @@ class Pool:
                                  % len(self.nodes)}, 503
             used = [client["node"]["address"]] if client.get("node") else []
             used += client.get("history") or []
-            node = self._pick_node(exclude=used) or self._pick_node()
+            node = self._pick_node(exclude=used)
             if node is None:
-                return {"ok": False, "error": "no node known"}, 503
+                return {"ok": False, "error": "node shortage: no unused node left"}, 503
             if client.get("node"):
                 client["history"] = ([client["node"]["address"]]
                                      + (client["history"] or []))[:8]
@@ -810,6 +899,9 @@ class Pool:
             if account is None or account.get("stale"):
                 log("restore %s: account gone from ledger" % uid)
                 self.clients.pop(uid, None)
+                if account is not None:
+                    account["state"] = "dead"  # 沒有憑證就永遠不該再被配出去
+                    account["bound_uid"] = ""
                 continue
             try:
                 self.relays[uid] = Relay(self, uid, client["port"]).start()
@@ -818,13 +910,13 @@ class Pool:
         self.save()
 
     # -- 檢視 --------------------------------------------------------
-    def _client_json(self, uid):
+    def _client_json(self, uid, free_available=None):
         client = self.clients[uid]
         account = self.accounts.get(client["email"]) or {}
         node = client.get("node") or {}
         used = account.get("used", 0)
         cap = account.get("cap", 0)
-        state, label = self._state_of(uid, account)
+        state, label = self._state_of(uid, account, free_available)
         return {"uid": uid, "port": client["port"],
                 "account": mask_email(client["email"]),
                 "node": node.get("address", ""),
@@ -833,7 +925,9 @@ class Pool:
                 "state": state, "state_label": label,
                 "previous": mask_email(client.get("previous", "")) or ""}
 
-    def _state_of(self, uid, account):
+    def _state_of(self, uid, account, free_available=None):
+        if free_available is None:
+            free_available = self._free_account() is not None
         if not account:
             return "err", "帳號不在帳本"
         state = account.get("state")
@@ -841,9 +935,9 @@ class Pool:
             return "muted", "尚未服務"
         if state == "dead":
             return "err", "帳號失效"
-        if state == "exhausted" and self._take_account() is None:
+        if state == "exhausted" and not free_available:
             return "err", "額度用盡且無備援"
-        if account.get("used", 0) >= account.get("cap", 0) * QUOTA_SOFT:
+        if self._spent(account):
             return "warn", "額度將盡"
         return "ok", "服務中"
 
@@ -860,7 +954,9 @@ class Pool:
                       "exhausted": 0, "dead": 0}
             for account in self.accounts.values():
                 counts[account["state"]] = counts.get(account["state"], 0) + 1
-            return {"clients": {uid: self._client_json(uid) for uid in self.clients},
+            free_available = counts["free"] > 0
+            return {"clients": {uid: self._client_json(uid, free_available)
+                                for uid in self.clients},
                     "accounts": counts,
                     "nodes": self.nodes,
                     "ledger": "%s (%d line(s) skipped)" % (self.ledger, len(self._skipped)),
@@ -899,12 +995,14 @@ class Pool:
                     spent = account["used"] >= account["cap"] * QUOTA_SOFT
                     if account["state"] == "dead" or spent:
                         self.swap(uid, "dead" if account["state"] == "dead" else "quota")
+                self.save()  # 計量是累積在記憶體裡的，每一輪落盤才撐得過重啟
             except Exception as exc:  # 監督迴圈不能因為一輪壞掉就停
                 log("supervise: %r" % (exc,))
 
 
 class Handler(BaseHTTPRequestHandler):
     pool = None  # main() 設定
+    timeout = 15  # 沒送完的請求不能永遠佔一條執行緒
 
     def _send(self, code, payload, ctype="application/json"):
         body = (payload if isinstance(payload, str)
@@ -927,8 +1025,9 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             return self._send(200, UI_HTML, "text/html")
         if path == "/register":
-            if not query.get("uid"):
-                return self._send(400, {"ok": False, "error": "uid required"})
+            if not UID_RE.match(query.get("uid") or ""):
+                return self._send(400, {"ok": False,
+                                        "error": "uid must match [A-Za-z0-9._-]{1,64}"})
             body, code = pool.register(query["uid"])
             return self._send(code, body)
         if path == "/rotate":
@@ -941,9 +1040,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/accounts":
             return self._send(200, {"accounts": pool._accounts_json()})
         if path == "/nodes":
-            nodes = pool.nodes
-            cc = (query.get("country") or "").upper()
-            return self._send(200, {"count": len(nodes), "nodes": nodes})
+            return self._send(200, {"count": len(pool.nodes), "nodes": pool.nodes})
         if path == "/sub":
             return self._send(200, pool.subscription(query.get("uid")), "text/yaml")
         return self._send(404, {"error": "not found"})
@@ -966,7 +1063,10 @@ def main():
     try:
         server.serve_forever()
     except KeyboardInterrupt:
+        pass
+    finally:
         stop.set()
+        pool.save()  # 記憶體裡的計量只能在這裡補寫
 
 
 if __name__ == "__main__":

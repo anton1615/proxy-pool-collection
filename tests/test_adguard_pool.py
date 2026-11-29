@@ -89,6 +89,10 @@ class PoolCase(unittest.TestCase):
             for item in rows:
                 handle.write(json.dumps(item) + "\n")
 
+    def two_nodes(self):
+        return (row("a@x.test"),
+                row("b@x.test", address="2001:db8::2", sni="two.test"))
+
     def pool(self, dial=None):
         pool = adguardpool.Pool(state_path=self.state, ledger=self.ledger,
                                 node_table="", front_base=0, bind_host="127.0.0.1",
@@ -96,7 +100,6 @@ class PoolCase(unittest.TestCase):
         pool.load().refresh(force=True)
         return pool
 
-    # -- U1 ---------------------------------------------------------
     def test_three_valid_rows_become_accounts(self):
         self.write_ledger(row("a@x.test"), row("b@x.test"), row("c@x.test"))
         pool = self.pool()
@@ -125,7 +128,7 @@ class PoolCase(unittest.TestCase):
         self.assertEqual(pool._skipped[0]["reason"], "not json")
 
     def test_refresh_only_rereads_a_changed_ledger(self):
-        self.write_ledger(row("a@x.test"))
+        self.write_ledger(*self.two_nodes())
         pool = self.pool()
         self.assertFalse(pool.refresh())
         self.write_ledger(row("a@x.test"), row("b@x.test"))
@@ -133,7 +136,7 @@ class PoolCase(unittest.TestCase):
         self.assertEqual(len(pool.accounts), 2)
 
     def test_state_round_trips_and_holds_no_credentials(self):
-        self.write_ledger(row("a@x.test"))
+        self.write_ledger(*self.two_nodes())
         pool = self.pool()
         body, code = pool.register("laptop")
         self.assertEqual(code, 200)
@@ -147,7 +150,7 @@ class PoolCase(unittest.TestCase):
         self.assertEqual(again.clients["laptop"]["port"], body["port"])
 
     def test_bound_account_survives_a_ledger_without_it(self):
-        self.write_ledger(row("a@x.test"), row("b@x.test"))
+        self.write_ledger(*self.two_nodes())
         pool = self.pool()
         pool.register("laptop")
         self.write_ledger(row("b@x.test"))
@@ -155,7 +158,6 @@ class PoolCase(unittest.TestCase):
         self.assertIn("a@x.test", pool.accounts)
         self.assertEqual(pool.accounts["a@x.test"]["state"], "bound")
 
-    # -- U2 ---------------------------------------------------------
     def test_dial_sends_basic_credential_and_target(self):
         node = FakeNode()
         account = {"email": "a@x.test", "user": "user1", "secret": "pass1"}
@@ -182,7 +184,7 @@ class PoolCase(unittest.TestCase):
 
     def test_http_connect_front_echoes_through_the_node(self):
         node = FakeNode()
-        self.write_ledger(row("a@x.test"))
+        self.write_ledger(*self.two_nodes())
         pool = self.pool(dial=lambda acct, nd, target: adguardpool.dial_node(
             acct, {"address": "127.0.0.1", "port": node.port, "sni": "f"}, target))
         body, _ = pool.register("laptop")
@@ -199,7 +201,7 @@ class PoolCase(unittest.TestCase):
 
     def test_socks5_front_reaches_the_node(self):
         node = FakeNode()
-        self.write_ledger(row("a@x.test"))
+        self.write_ledger(*self.two_nodes())
         pool = self.pool(dial=lambda acct, nd, target: adguardpool.dial_node(
             acct, {"address": "127.0.0.1", "port": node.port, "sni": "f"}, target))
         body, _ = pool.register("laptop")
@@ -221,7 +223,7 @@ class PoolCase(unittest.TestCase):
 
     def test_bytes_are_counted_against_the_bound_account(self):
         node = FakeNode()
-        self.write_ledger(row("a@x.test"))
+        self.write_ledger(*self.two_nodes())
         pool = self.pool(dial=lambda acct, nd, target: adguardpool.dial_node(
             acct, {"address": "127.0.0.1", "port": node.port, "sni": "f"}, target))
         body, _ = pool.register("laptop")
@@ -231,17 +233,17 @@ class PoolCase(unittest.TestCase):
             client.recv(4096)
             client.sendall(b"12345")
             client.recv(4096)
+            client.close()  # 尾數在收線時才落帳
             deadline = time.time() + 5
             while time.time() < deadline and pool.accounts["a@x.test"]["used"] < 10:
                 time.sleep(0.02)
             self.assertGreaterEqual(pool.accounts["a@x.test"]["used"], 10)
         finally:
-            client.close()
             pool.delete("laptop")
 
     def test_a_live_connection_keeps_its_account_across_a_swap(self):
         node = FakeNode()
-        self.write_ledger(row("a@x.test"), row("b@x.test"))
+        self.write_ledger(*self.two_nodes())
         pool = self.pool(dial=lambda acct, nd, target: adguardpool.dial_node(
             acct, {"address": "127.0.0.1", "port": node.port, "sni": "f"}, target))
         body, _ = pool.register("laptop")
@@ -258,9 +260,8 @@ class PoolCase(unittest.TestCase):
             client.close()
             pool.delete("laptop")
 
-    # -- U3 ---------------------------------------------------------
     def test_register_is_idempotent_per_uid(self):
-        self.write_ledger(row("a@x.test"), row("b@x.test"))
+        self.write_ledger(*self.two_nodes())
         pool = self.pool()
         first, code = pool.register("laptop")
         second, code2 = pool.register("laptop")
@@ -270,10 +271,19 @@ class PoolCase(unittest.TestCase):
         self.assertEqual(pool.accounts["b@x.test"]["state"], "free")
         pool.delete("laptop")
 
-    def test_register_without_a_spare_account_reports_the_shortage(self):
+    def test_register_refuses_a_single_node_pool(self):
         self.write_ledger(row("a@x.test"))
         pool = self.pool()
+        body, code = pool.register("laptop")
+        self.assertEqual(code, 503)
+        self.assertIn("node shortage", body["error"])
+        self.assertEqual(pool.clients, {})
+
+    def test_register_without_a_spare_account_reports_the_shortage(self):
+        self.write_ledger(*self.two_nodes())
+        pool = self.pool()
         pool.register("laptop")
+        pool.accounts["b@x.test"]["state"] = "exhausted"
         body, code = pool.register("desktop")
         self.assertEqual(code, 503)
         self.assertIn("no unused account", body["error"])
@@ -281,7 +291,7 @@ class PoolCase(unittest.TestCase):
         pool.delete("laptop")
 
     def test_quota_crossing_moves_new_connections_to_the_next_account(self):
-        self.write_ledger(row("a@x.test"), row("b@x.test"))
+        self.write_ledger(*self.two_nodes())
         pool = self.pool()
         first, _ = pool.register("laptop")
         pool.accounts["a@x.test"]["used"] = int(
@@ -291,12 +301,13 @@ class PoolCase(unittest.TestCase):
         client = status["clients"]["laptop"]
         self.assertEqual(client["port"], first["port"])
         self.assertEqual(pool.clients["laptop"]["email"], "b@x.test")
-        self.assertEqual(client["previous"], adguardpool.mask_email("a@x.test"))
+        self.assertEqual(client["previous"], "a***@x.test")
+        self.assertNotIn("a@x.test", str(client))
         self.assertEqual(pool.accounts["a@x.test"]["state"], "exhausted")
         pool.delete("laptop")
 
     def test_407_marks_the_account_dead_and_swaps_the_client(self):
-        self.write_ledger(row("a@x.test"), row("b@x.test"))
+        self.write_ledger(*self.two_nodes())
         calls = []
 
         def dial(account, node, target):
@@ -334,16 +345,17 @@ class PoolCase(unittest.TestCase):
         pool.delete("laptop")
 
     def test_rotate_reports_a_node_shortage(self):
-        self.write_ledger(row("a@x.test"))
+        self.write_ledger(*self.two_nodes())
         pool = self.pool()
         pool.register("laptop")
+        self.assertEqual(pool.rotate("laptop")[1], 200)
         reply, code = pool.rotate("laptop")
         self.assertEqual(code, 503)
         self.assertIn("node shortage", reply["error"])
         pool.delete("laptop")
 
     def test_delete_frees_the_port_and_the_account(self):
-        self.write_ledger(row("a@x.test"), row("b@x.test"))
+        self.write_ledger(*self.two_nodes())
         pool = self.pool()
         first, _ = pool.register("laptop")
         pool.accounts["a@x.test"]["used"] = 10
@@ -355,7 +367,7 @@ class PoolCase(unittest.TestCase):
         pool.delete("laptop")
 
     def test_restore_reopens_saved_ports_and_drops_missing_accounts(self):
-        self.write_ledger(row("a@x.test"), row("b@x.test"))
+        self.write_ledger(*self.two_nodes())
         pool = self.pool()
         body, _ = pool.register("laptop")
         pool.register("desktop")
@@ -373,8 +385,134 @@ class PoolCase(unittest.TestCase):
         for relay in again.relays.values():
             relay.close()
 
-    def test_subscription_names_the_registered_port(self):
+    def test_a_dead_account_with_no_spare_is_reported_not_reused(self):
+        self.write_ledger(*self.two_nodes())
+        pool = self.pool()
+        pool.register("laptop")
+        pool.mark_dead(pool.accounts["a@x.test"], "407")
+        pool.accounts["b@x.test"]["state"] = "exhausted"
+        account, _ = pool.swap("laptop", "dead")
+        self.assertIsNone(account, "swap 沒有備援時不能把已死的帳號交回去")
+        pool.delete("laptop")
+
+    def test_one_node_needs_two_failures_and_two_nodes_need_one_each(self):
         self.write_ledger(row("a@x.test"))
+        pool = self.pool()
+        account, node = pool.accounts["a@x.test"], pool.nodes[0]
+        pool.note_node_failure(account, node, "tls")
+        self.assertNotEqual(account["state"], "dead",
+                            "單一節點第一次失敗還不該判死")
+        pool.note_node_failure(account, node, "tls")
+        self.assertEqual(account["state"], "dead")
+
+        self.write_ledger(row("a@x.test", address="2001:db8::1", sni="one.test"),
+                         row("b@x.test", address="2001:db8::2", sni="two.test"))
+        self.state = os.path.join(self.dir, "state-two-nodes.json")  # dead 會黏在 state 上
+        pool = self.pool()
+        account = pool.accounts["a@x.test"]
+        pool.note_node_failure(account, pool.nodes[0], "tls")
+        self.assertNotEqual(account["state"], "dead")
+        pool.note_node_failure(account, pool.nodes[1], "tls")
+        self.assertEqual(account["state"], "dead",
+                         "同一帳號在兩顆不同節點都失敗才算死")
+
+    def test_a_successful_dial_clears_the_failure_counter(self):
+        self.write_ledger(*self.two_nodes())
+        pool = self.pool()
+        account, node = pool.accounts["a@x.test"], pool.nodes[0]
+        pool.note_node_failure(account, node, "tls")
+        pool.note_node_ok(account, node)
+        pool.note_node_failure(account, node, "tls")
+        self.assertNotEqual(account["state"], "dead",
+                            "中間成功過就不算連續失敗")
+
+
+    def test_metering_flushes_without_closing_the_connection(self):
+        node = FakeNode()
+        self.write_ledger(*self.two_nodes())
+        pool = self.pool(dial=lambda acct, nd, target: adguardpool.dial_node(
+            acct, {"address": "127.0.0.1", "port": node.port, "sni": "f"}, target))
+        body, _ = pool.register("laptop")
+        old, adguardpool.METER_FLUSH = adguardpool.METER_FLUSH, 4
+        client = socket.create_connection(("127.0.0.1", body["port"]), timeout=5)
+        try:
+            client.sendall(b"CONNECT example.test:443 HTTP/1.1\r\n\r\n")
+            client.recv(4096)
+            client.sendall(b"0123456789")
+            client.recv(4096)
+            deadline = time.time() + 5
+            while time.time() < deadline and pool.accounts["a@x.test"]["used"] < 4:
+                time.sleep(0.02)
+            self.assertGreaterEqual(pool.accounts["a@x.test"]["used"], 4)
+        finally:
+            adguardpool.METER_FLUSH = old
+            client.close()
+            pool.delete("laptop")
+
+    def test_kill_idle_drops_an_established_connection(self):
+        node = FakeNode()
+        self.write_ledger(*self.two_nodes())
+        pool = self.pool(dial=lambda acct, nd, target: adguardpool.dial_node(
+            acct, {"address": "127.0.0.1", "port": node.port, "sni": "f"}, target))
+        body, _ = pool.register("laptop")
+        relay = pool.relays["laptop"]
+        client = socket.create_connection(("127.0.0.1", body["port"]), timeout=5)
+        try:
+            client.sendall(b"CONNECT example.test:443 HTTP/1.1\r\n\r\n")
+            client.recv(4096)
+            self.assertEqual(len(relay.conns), 1)
+            relay.kill_idle(0, 0)
+            self.assertEqual(relay.conns, {})
+            self.assertEqual(client.recv(4096), b"")  # 對面真的被關了
+        finally:
+            client.close()
+            pool.delete("laptop")
+
+    def test_exhausted_without_a_spare_refuses_and_says_so(self):
+        self.write_ledger(*self.two_nodes())
+        pool = self.pool(dial=lambda acct, nd, target: (_ for _ in ()).throw(
+            adguardpool.NodeFailure("should not dial")))
+        body, _ = pool.register("laptop")
+        pool.accounts["a@x.test"]["used"] = pool.accounts["a@x.test"]["cap"]
+        pool.accounts["b@x.test"]["state"] = "exhausted"
+        pool.add_bytes("a@x.test", 1)
+        self.assertEqual(pool.accounts["a@x.test"]["state"], "exhausted")
+        client = socket.create_connection(("127.0.0.1", body["port"]), timeout=5)
+        try:
+            client.sendall(b"CONNECT example.test:443 HTTP/1.1\r\n\r\n")
+            reply = client.recv(4096)
+        finally:
+            client.close()
+        self.assertIn(b"502", reply)
+        label = pool.status()["clients"]["laptop"]["state_label"]
+        self.assertEqual(label, "額度用盡且無備援")
+        pool.delete("laptop")
+
+    def test_socks5_client_gets_a_socks_error_not_http(self):
+        self.write_ledger(*self.two_nodes())
+
+        def broken(acct, nd, target):
+            raise adguardpool.NodeFailure("nope")
+
+        pool = self.pool(dial=broken)
+        body, _ = pool.register("laptop")
+        client = socket.create_connection(("127.0.0.1", body["port"]), timeout=5)
+        try:
+            client.sendall(b"\x05\x01\x00")
+            client.recv(2)
+            host = b"example.test"
+            client.sendall(b"\x05\x01\x00\x03" + bytes([len(host)]) + host
+                           + struct.pack("!H", 443))
+            reply = client.recv(10)
+        finally:
+            client.close()
+        self.assertEqual(reply[0], 5)
+        self.assertEqual(reply[1], 5)  # REP=0x05 connection refused，不是 HTTP 502
+        pool.delete("laptop")
+
+
+    def test_subscription_names_the_registered_port(self):
+        self.write_ledger(*self.two_nodes())
         pool = self.pool()
         body, _ = pool.register("laptop")
         text = pool.subscription("laptop")
@@ -384,7 +522,7 @@ class PoolCase(unittest.TestCase):
         pool.delete("laptop")
 
     def test_month_rollover_clears_metering_and_lifts_exhausted(self):
-        self.write_ledger(row("a@x.test"))
+        self.write_ledger(*self.two_nodes())
         pool = self.pool()
         pool.accounts["a@x.test"]["used"] = pool.accounts["a@x.test"]["cap"]
         pool.accounts["a@x.test"]["state"] = "exhausted"
