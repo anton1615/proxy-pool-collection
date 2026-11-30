@@ -1,0 +1,6 @@
+{
+ "recipient": "age1vf432g399meqjay0dv35ngezlvemvk3s6pak43umg5em0lkmxevsmmwgl7",
+ "identity": "AGE-SECRET-KEY-18NZFA6M6H8G2C06WU5J0XZCWSZNWTCTVR8AQ6XTUX769M8NA4ZAQ4RPS5D",
+ "plaintext": "mixed-port: 7890\nproxies:\n  - name: \"池一 ☂ 日本\"\n    type: socks5\n    server: example.com\n    port: 20014\n  - name: \"pool-two\"\n    type: socks5\n    server: example.com\n    port: 20015\nrules:\n  - MATCH,池一 ☂ 日本\n",
+ "randomness": "15357ed5aa355ceb581cb68fa8a824e4dcd51b8ca67ff147f8264f0e3568e5387f657640e28850de126fa83b20bece3963cbddf62edf4248f0f2de1e310d7b5f"
+}

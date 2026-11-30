@@ -1,0 +1,440 @@
+[
+ {
+  "name": "armor_crlf",
+  "expect": "success",
+  "comment": "CRLF is allowed as a end of line for armored files",
+  "plaintext_size": 3
+ },
+ {
+  "name": "armor_full_last_line",
+  "expect": "success",
+  "comment": "",
+  "plaintext_size": 40
+ },
+ {
+  "name": "armor_garbage_encoded",
+  "expect": "payload failure",
+  "comment": "there is trailing garbage encoded after the final chunk",
+  "plaintext_size": 65536
+ },
+ {
+  "name": "armor_header_crlf",
+  "expect": "header failure",
+  "comment": "lines in the header end with CRLF instead of LF",
+  "plaintext_size": null
+ },
+ {
+  "name": "armor_no_eol",
+  "expect": "success",
+  "comment": "there is no end of line at the end of the file",
+  "plaintext_size": 3
+ },
+ {
+  "name": "armor_no_match",
+  "expect": "no match",
+  "comment": "",
+  "plaintext_size": null
+ },
+ {
+  "name": "armor_whitespace_outside",
+  "expect": "success",
+  "comment": "whitespace is allowed before and after armored files",
+  "plaintext_size": 3
+ },
+ {
+  "name": "armor_x25519",
+  "expect": "success",
+  "comment": "",
+  "plaintext_size": 3
+ },
+ {
+  "name": "header_crlf",
+  "expect": "header failure",
+  "comment": "lines in the header end with CRLF instead of LF",
+  "plaintext_size": null
+ },
+ {
+  "name": "hmac_bad",
+  "expect": "HMAC failure",
+  "comment": "",
+  "plaintext_size": null
+ },
+ {
+  "name": "hmac_extra_space",
+  "expect": "header failure",
+  "comment": "",
+  "plaintext_size": null
+ },
+ {
+  "name": "hmac_garbage",
+  "expect": "header failure",
+  "comment": "",
+  "plaintext_size": null
+ },
+ {
+  "name": "hmac_missing",
+  "expect": "header failure",
+  "comment": "",
+  "plaintext_size": null
+ },
+ {
+  "name": "hmac_no_space",
+  "expect": "header failure",
+  "comment": "",
+  "plaintext_size": null
+ },
+ {
+  "name": "hmac_not_canonical",
+  "expect": "header failure",
+  "comment": "the base64 encoding of the HMAC is not canonical",
+  "plaintext_size": null
+ },
+ {
+  "name": "hmac_trailing_space",
+  "expect": "header failure",
+  "comment": "",
+  "plaintext_size": null
+ },
+ {
+  "name": "hmac_truncated",
+  "expect": "header failure",
+  "comment": "",
+  "plaintext_size": null
+ },
+ {
+  "name": "hybrid_x25519_arg",
+  "expect": "header failure",
+  "comment": "the X25519 stanza has a hybrid enc",
+  "plaintext_size": null
+ },
+ {
+  "name": "scrypt_and_x25519",
+  "expect": "header failure",
+  "comment": "scrypt stanzas must be alone in the header",
+  "plaintext_size": null
+ },
+ {
+  "name": "stanza_bad_start",
+  "expect": "header failure",
+  "comment": "",
+  "plaintext_size": null
+ },
+ {
+  "name": "stanza_base64_padding",
+  "expect": "header failure",
+  "comment": "",
+  "plaintext_size": null
+ },
+ {
+  "name": "stanza_empty_argument",
+  "expect": "header failure",
+  "comment": "",
+  "plaintext_size": null
+ },
+ {
+  "name": "stanza_empty_body",
+  "expect": "success",
+  "comment": "",
+  "plaintext_size": 3
+ },
+ {
+  "name": "stanza_empty_last_line",
+  "expect": "success",
+  "comment": "",
+  "plaintext_size": 3
+ },
+ {
+  "name": "stanza_invalid_character",
+  "expect": "header failure",
+  "comment": "",
+  "plaintext_size": null
+ },
+ {
+  "name": "stanza_long_line",
+  "expect": "header failure",
+  "comment": "a body line is longer than 64 columns",
+  "plaintext_size": null
+ },
+ {
+  "name": "stanza_missing_body",
+  "expect": "header failure",
+  "comment": "every stanza must end with a short body line, even if empty",
+  "plaintext_size": null
+ },
+ {
+  "name": "stanza_missing_final_line",
+  "expect": "header failure",
+  "comment": "every stanza must end with a short body line",
+  "plaintext_size": null
+ },
+ {
+  "name": "stanza_multiple_short_lines",
+  "expect": "header failure",
+  "comment": "a short body line ends the stanza",
+  "plaintext_size": null
+ },
+ {
+  "name": "stanza_no_arguments",
+  "expect": "header failure",
+  "comment": "",
+  "plaintext_size": null
+ },
+ {
+  "name": "stanza_not_canonical",
+  "expect": "header failure",
+  "comment": "",
+  "plaintext_size": null
+ },
+ {
+  "name": "stanza_spurious_cr",
+  "expect": "header failure",
+  "comment": "",
+  "plaintext_size": null
+ },
+ {
+  "name": "stanza_valid_characters",
+  "expect": "success",
+  "comment": "",
+  "plaintext_size": 3
+ },
+ {
+  "name": "stream_bad_tag",
+  "expect": "payload failure",
+  "comment": "",
+  "plaintext_size": 0
+ },
+ {
+  "name": "stream_bad_tag_second_chunk",
+  "expect": "payload failure",
+  "comment": "",
+  "plaintext_size": 65536
+ },
+ {
+  "name": "stream_bad_tag_second_chunk_full",
+  "expect": "payload failure",
+  "comment": "",
+  "plaintext_size": 65536
+ },
+ {
+  "name": "stream_empty_payload",
+  "expect": "success",
+  "comment": "",
+  "plaintext_size": 0
+ },
+ {
+  "name": "stream_last_chunk_empty",
+  "expect": "payload failure",
+  "comment": "final STREAM chunk can't be empty unless whole payload is empty",
+  "plaintext_size": 65536
+ },
+ {
+  "name": "stream_last_chunk_full",
+  "expect": "success",
+  "comment": "",
+  "plaintext_size": 65536
+ },
+ {
+  "name": "stream_last_chunk_full_second",
+  "expect": "success",
+  "comment": "",
+  "plaintext_size": 131072
+ },
+ {
+  "name": "stream_missing_tag",
+  "expect": "payload failure",
+  "comment": "",
+  "plaintext_size": 0
+ },
+ {
+  "name": "stream_no_chunks",
+  "expect": "payload failure",
+  "comment": "",
+  "plaintext_size": 0
+ },
+ {
+  "name": "stream_no_final",
+  "expect": "payload failure",
+  "comment": "",
+  "plaintext_size": 0
+ },
+ {
+  "name": "stream_no_final_full",
+  "expect": "payload failure",
+  "comment": "",
+  "plaintext_size": 65536
+ },
+ {
+  "name": "stream_no_final_two_chunks",
+  "expect": "payload failure",
+  "comment": "",
+  "plaintext_size": 65536
+ },
+ {
+  "name": "stream_no_final_two_chunks_full",
+  "expect": "payload failure",
+  "comment": "",
+  "plaintext_size": 131072
+ },
+ {
+  "name": "stream_no_nonce",
+  "expect": "header failure",
+  "comment": "",
+  "plaintext_size": null
+ },
+ {
+  "name": "stream_short_chunk",
+  "expect": "payload failure",
+  "comment": "",
+  "plaintext_size": 0
+ },
+ {
+  "name": "stream_short_nonce",
+  "expect": "header failure",
+  "comment": "",
+  "plaintext_size": null
+ },
+ {
+  "name": "stream_short_second_chunk",
+  "expect": "payload failure",
+  "comment": "",
+  "plaintext_size": 65536
+ },
+ {
+  "name": "stream_three_chunks",
+  "expect": "success",
+  "comment": "",
+  "plaintext_size": 196608
+ },
+ {
+  "name": "stream_trailing_garbage_long",
+  "expect": "payload failure",
+  "comment": "",
+  "plaintext_size": 65536
+ },
+ {
+  "name": "stream_trailing_garbage_short",
+  "expect": "payload failure",
+  "comment": "",
+  "plaintext_size": 65536
+ },
+ {
+  "name": "stream_two_chunks",
+  "expect": "success",
+  "comment": "",
+  "plaintext_size": 131072
+ },
+ {
+  "name": "stream_two_final_chunks",
+  "expect": "payload failure",
+  "comment": "",
+  "plaintext_size": 65536
+ },
+ {
+  "name": "stream_two_final_chunks_full",
+  "expect": "payload failure",
+  "comment": "",
+  "plaintext_size": 65536
+ },
+ {
+  "name": "stream_two_final_chunks_second",
+  "expect": "payload failure",
+  "comment": "",
+  "plaintext_size": 131072
+ },
+ {
+  "name": "stream_two_final_chunks_short",
+  "expect": "payload failure",
+  "comment": "",
+  "plaintext_size": 0
+ },
+ {
+  "name": "version_unsupported",
+  "expect": "header failure",
+  "comment": "",
+  "plaintext_size": null
+ },
+ {
+  "name": "x25519",
+  "expect": "success",
+  "comment": "",
+  "plaintext_size": 3
+ },
+ {
+  "name": "x25519_bad_tag",
+  "expect": "no match",
+  "comment": "the ChaCha20Poly1305 authentication tag on the body of the X25519 stanza is wrong",
+  "plaintext_size": null
+ },
+ {
+  "name": "x25519_extra_argument",
+  "expect": "header failure",
+  "comment": "the X25519 stanza has an unexpected extra argument",
+  "plaintext_size": null
+ },
+ {
+  "name": "x25519_grease",
+  "expect": "success",
+  "comment": "",
+  "plaintext_size": 3
+ },
+ {
+  "name": "x25519_identity",
+  "expect": "header failure",
+  "comment": "the X25519 share is the identity point, so the shared secretis the disallowed all-zero value",
+  "plaintext_size": null
+ },
+ {
+  "name": "x25519_long_file_key",
+  "expect": "header failure",
+  "comment": "the file key must be checked to be 16 bytes before decrypting it",
+  "plaintext_size": null
+ },
+ {
+  "name": "x25519_long_share",
+  "expect": "header failure",
+  "comment": "an extra most-significant zero byte is appended to the X25519 share",
+  "plaintext_size": null
+ },
+ {
+  "name": "x25519_low_order",
+  "expect": "header failure",
+  "comment": "the X25519 share is a low-order point, so the shared secretis the disallowed all-zero value",
+  "plaintext_size": null
+ },
+ {
+  "name": "x25519_lowercase",
+  "expect": "no match",
+  "comment": "the first argument in the X25519 stanza is lowercase",
+  "plaintext_size": null
+ },
+ {
+  "name": "x25519_multiple_recipients",
+  "expect": "success",
+  "comment": "",
+  "plaintext_size": 3
+ },
+ {
+  "name": "x25519_no_match",
+  "expect": "no match",
+  "comment": "",
+  "plaintext_size": null
+ },
+ {
+  "name": "x25519_not_canonical_body",
+  "expect": "header failure",
+  "comment": "the base64 encoding of the share is not canonical",
+  "plaintext_size": null
+ },
+ {
+  "name": "x25519_not_canonical_share",
+  "expect": "header failure",
+  "comment": "the base64 encoding of the share is not canonical",
+  "plaintext_size": null
+ },
+ {
+  "name": "x25519_short_share",
+  "expect": "header failure",
+  "comment": "a trailing zero is missing from the X25519 share",
+  "plaintext_size": null
+ }
+]
