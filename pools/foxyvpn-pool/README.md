@@ -211,6 +211,57 @@ Two consequences worth saying out loud:
 Backend listeners are loopback-only; the token files and the state DB must
 stay `0600`.
 
+## 🔎 Observability
+
+The wrapper keeps two records under its pool directory, both with full UTC
+timestamps (the console log carries none):
+
+- `events.jsonl` — one JSON object per lifecycle fact: `spawn` (with `why`:
+  create / restore / rotate_upstream / rotate_tokens / heal / supervise),
+  `exit` (the second a backend process dies, with its exit code and how
+  long it ran), `front` (per public port, at most once a minute while
+  clients fail: dial refused, SOCKS reply timeout, request sent but never
+  answered, client that never spoke) and `probe_cycle` (token check totals).
+- `logs/<uid>-<hash>.log` — each backend's own log (pass renewals,
+  keepalive failures, tunnel errors), appended across restarts.
+
+A port that stopped serving is read off the two together: the `exit` line
+gives the moment and the code, the backend log the reason, the `front`
+lines what clients saw and for how long.
+
+```console
+$ jq -c 'select(.uid=="laptop")' events.jsonl
+$ tail -n 50 logs/laptop-*.log
+```
+
+The backend logs keep a 256 KiB tail as `.log.1`; `events.jsonl` rotates at 5 MiB and keeps the whole previous file as `.1`.
+
+### Recovery on exit
+
+`watch_backends()` notices a backend exit within a second, records it and
+immediately schedules a replacement instead of waiting for the next poll
+tick. Recovery:
+
+- probes the instance's own five tokens (concurrently, bounded), swaps the
+  unusable ones for free accounts, and rewrites the token file before the
+  replacement starts — a renewal-401 exit does not respawn the same
+  rejected set;
+- swaps through the same buffered path as rotate and country switching: the
+  new backend is ready before clients are pointed at it and the old one
+  drains;
+- backs off per instance: 0 s for the first exit, then 15 s, 60 s, 180 s,
+  capped at 300 s. The ladder resets only after a replacement has stayed
+  alive for `RECOVERY_STABLE_SECONDS` (300 s);
+- events `recovery` per attempt (`attempt`, `ok`, `degraded`, `delay`) and
+  `spawn why=recover` for each replacement. `degraded=true` means the free
+  pool could not refill the set; the survivors keep serving.
+
+The periodic probe and `supervise()` stay unchanged as the safety nets: the
+probe still marks revoked tokens dead every `--poll-interval` seconds, and
+`supervise()` still restarts a backend whose exit recovery could not handle.
+Known limit: a token revoked between two probes is still only noticed at the
+next probe, so the instance may carry it until then.
+
 ## 🧩 Layout
 
 ```
