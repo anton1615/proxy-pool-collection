@@ -88,7 +88,7 @@ it carries have drained.
   and moves an instance to a fresh set **before** its current one runs dry.
   Accounts with quota left return to the pool; empty ones are marked dead.
 - If a backend dies on its own (foxyvpn exits when proxy-pass renewal fails
-  for 120 s), the next poll cycle replaces it — same public port.
+  for 120 s), it is replaced at once — same public port (see Recovery on exit).
 
 ## 🚀 Install
 
