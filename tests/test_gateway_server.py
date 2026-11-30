@@ -19,8 +19,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "webui"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server as shell  # noqa: E402
-from gateway import config, main, server  # noqa: E402
+from gateway import ageenc, config, main, mihomo, profile, server  # noqa: E402
+import age_testkit  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GATEWAY_DIR = os.path.join(REPO, "webui", "gateway")
@@ -65,6 +67,8 @@ class EchoHandler(BaseHTTPRequestHandler):
     """Stands in for the shell: records what reaches it, answers the fixed routes, echoes the rest."""
     protocol_version = "HTTP/1.1"
     seen = []
+    # Pool inventories by status path: a (status, body) pair, or "hang" to never answer.
+    statuses = {}
 
     def log_message(self, *a):
         pass
@@ -72,6 +76,9 @@ class EchoHandler(BaseHTTPRequestHandler):
     def _echo(self):
         length = int(self.headers.get("Content-Length") or 0)
         EchoHandler.seen.append((self.command, self.path, dict(self.headers), self.rfile.read(length)))
+        if self.path in EchoHandler.statuses:
+            self._status(EchoHandler.statuses[self.path])
+            return
         if self.path in ROUTES:
             status, body, ctype, extra = ROUTES[self.path]
         elif self.path == "/p/urn/hang":
@@ -87,6 +94,20 @@ class EchoHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _status(self, answer):
+        """One pool's /status: a (status, body) pair, or "hang", which never answers
+        and leaves the read to end at the reader's own timeout."""
+        if answer == "hang":
+            time.sleep(1)
+            return
+        status, body = answer
+        raw = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
 
     do_GET = do_HEAD = do_POST = do_PUT = _echo
 
@@ -188,6 +209,113 @@ class Gateway:
         self.http.server_close()
         self.relay.close()
         self.thread.join(5)
+
+
+def found(pool, uid, port, ptype="socks5"):
+    """One instance as the profile builder normalises it."""
+    return {"pool": pool, "uid": uid, "type": ptype, "host": "127.0.0.1", "port": port}
+
+
+def answer(pool, *uids):
+    """Make the stub shell list uids on a pool, on local ports 20001 up, at its real status path."""
+    entries = [(uid, 20001 + index) for index, uid in enumerate(uids)]
+    if pool == "ws":
+        body = {"nodes": [{"uid": uid, "socks": "socks5://127.0.0.1:%d" % port} for uid, port in entries]}
+    elif pool == "vg":
+        body = {"clients": {uid: {"port": port} for uid, port in entries}}
+    else:
+        body = {"instances": [{"uid": uid, "proxy": "socks5://127.0.0.1:%d" % port} for uid, port in entries]}
+    EchoHandler.statuses[profile.POOLS[pool].status] = (200, body)
+
+
+def hold_ports(count):
+    """Bind count consecutive loopback ports and keep them, so a test can hand the range to the manager."""
+    while True:
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        base = probe.getsockname()[1]
+        probe.close()
+        held = []
+        try:
+            for port in range(base, base + count):
+                sock = socket.socket()
+                held.append(sock)
+                sock.bind(("127.0.0.1", port))
+            return held
+        except OSError:
+            for sock in held:
+                sock.close()
+
+
+def listen(port):
+    """One stub VLESS listener: answers whatever arrives with a status, then closes."""
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", port))
+    sock.listen(16)
+
+    def serve():
+        while True:
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return
+            with conn:
+                try:
+                    conn.settimeout(2)
+                    conn.recv(65536)
+                    conn.sendall(b"HTTP/1.1 400 X\r\nContent-Length: 0\r\n\r\n")
+                except OSError:
+                    pass
+
+    threading.Thread(target=serve, daemon=True).start()
+    return sock
+
+
+class ControllerHandler(BaseHTTPRequestHandler):
+    """The controller's reload route; the server behind it decides what a reload does."""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def do_PUT(self):
+        srv = self.server
+        length = int(self.headers.get("Content-Length") or 0)
+        listeners = json.loads(json.loads(self.rfile.read(length))["payload"])["listeners"]
+        if srv.put_status == 204:
+            srv.apply(listeners)
+        self.send_response(srv.put_status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+class StubController(ThreadingHTTPServer):
+    """Stands in for mihomo's controller: a reload it accepts binds the listeners
+    of the config it was handed; any other status refuses it."""
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), ControllerHandler)
+        self.put_status = 204
+        self.sockets = {}
+
+    def apply(self, listeners):
+        wanted = {listener["port"] for listener in listeners}
+        for port, sock in list(self.sockets.items()):
+            if port not in wanted:
+                del self.sockets[port]
+                sock.shutdown(socket.SHUT_RDWR)
+                sock.close()
+        for port in wanted:
+            if port not in self.sockets:
+                self.sockets[port] = listen(port)
+
+    def reset(self):
+        for sock in self.sockets.values():
+            sock.shutdown(socket.SHUT_RDWR)
+            sock.close()
+        self.sockets.clear()
+        self.put_status = 204
 
 
 class GatewayTest(unittest.TestCase):
@@ -667,6 +795,236 @@ class GatewayTest(unittest.TestCase):
         proc.send_signal(signal.SIGINT)
         self.assertEqual(proc.wait(timeout=10), 0)
         proc.stderr.close()
+
+
+SUB = "/" + PREFIX + "/sub"
+STATUS_PATHS = [profile.POOLS[pool].status for pool in profile.POOLS]
+
+
+class SubscriptionTest(unittest.TestCase):
+    """The subscription route on a real mihomo manager, with a stub controller and
+    stub listeners; the stub shell serves the pools' statuses at their real paths."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.echo = start_echo()
+        cls.ctrl = StubController()
+        threading.Thread(target=cls.ctrl.serve_forever, daemon=True).start()
+        cls.pinned, _ = age_testkit.known_answer()
+        cls.identity = ageenc.bech32_decode(cls.pinned["identity"])[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.ctrl.reset()
+        for srv in (cls.echo, cls.ctrl):
+            srv.shutdown()
+            srv.server_close()
+
+    def setUp(self):
+        EchoHandler.seen.clear()
+        EchoHandler.statuses = {}
+        self.ctrl.reset()
+        self.tmp = tempfile.TemporaryDirectory(prefix="ppc-gateway-sub-")
+        self.addCleanup(self.tmp.cleanup)
+        # The listener range is held until the stub controller is about to bind it.
+        self.held = hold_ports(4)
+        self.addCleanup(self.release_ports)
+        base = self.held[0].getsockname()[1]
+        self.cfg = make_config(shell_url="http://127.0.0.1:%d" % self.echo.server_address[1],
+                               age_recipient=self.pinned["recipient"], mihomo_bin="",
+                               state_dir=os.path.join(self.tmp.name, "state"),
+                               controller_port=self.ctrl.server_address[1],
+                               listener_port_base=base, listener_port_max=base + 3)
+        self.mgr = mihomo.Mihomo(self.cfg)
+        self.addCleanup(self.mgr.close)
+        self.port = self.start_gateway(self.cfg, self.mgr).server_address[1]
+
+    def release_ports(self):
+        for sock in self.held:
+            sock.close()
+        self.held = []
+
+    def start_gateway(self, cfg, manager):
+        """An HTTP port from the server's constructor, serving until the test ends."""
+        http = server.GatewayServer(cfg["http_port"], cfg, manager)
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(http.server_close)
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(http.shutdown)
+        return http
+
+    def opened(self, body):
+        """The profile behind a subscription body."""
+        return age_testkit.decrypt(body, self.identity).decode("utf-8")
+
+    def quiet(self, *args, **kwargs):
+        """A request to this gateway with the log captured: (status, headers, body)."""
+        with contextlib.redirect_stderr(io.StringIO()):
+            return request(self.port, *args, **kwargs)
+
+    def listed(self, **kwargs):
+        """The node names of the profile the subscription answers with."""
+        built = json.loads(self.opened(self.quiet("GET", SUB, **kwargs)[2]))
+        return [node["name"] for node in built["proxies"]]
+
+    def assert_refused(self, cause, port=None):
+        """Fetch once: an empty 502 with no challenge, and one request line that
+        names cause and carries no secret. Returns the seconds the fetch took."""
+        log = io.StringIO()
+        started = time.monotonic()
+        with contextlib.redirect_stderr(log):
+            status, headers, body = request(port or self.port, "GET", SUB)
+        elapsed = time.monotonic() - started
+        self.assertEqual((status, body), (502, b""))
+        self.assertNotIn("WWW-Authenticate", headers)
+        self.assertNotIn("Server", headers)
+        for name, value in SAFE_HEADERS.items():
+            self.assertEqual(headers.get(name), value)
+        requests = [line for line in log.getvalue().splitlines() if " route=sub " in line]
+        self.assertEqual(len(requests), 1, log.getvalue())
+        self.assertRegex(requests[0], r"\Appc gateway \S+Z event=%s method=GET route=sub "
+                                     r"status=502 dur=\d+\.\d{3}\Z" % cause)
+        for secret in [PREFIX, PASSWORD, "Authorization"]:
+            self.assertNotIn(secret, log.getvalue())
+        return elapsed
+
+    def test_subscription_is_armored_and_decrypts_to_the_applied_inventory(self):
+        answer("foxy", "a", "b")
+        answer("urn", "c")
+        answer("ws")
+        answer("vg", "d")
+        self.release_ports()
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            status, headers, body = request(self.port, "GET", SUB)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "text/plain; charset=utf-8")
+        self.assertEqual(headers.get("Content-Length"), str(len(body)))
+        self.assertNotIn("WWW-Authenticate", headers)
+        self.assertTrue(body.startswith(age_testkit.BEGIN), body[:40])
+        self.assertTrue(body.endswith(age_testkit.END + b"\n"))
+        # ws reported no instance: it gets no node and no group.
+        inventory = {"foxy": [found("foxy", "a", 20001), found("foxy", "b", 20002)],
+                     "urn": [found("urn", "c", 20001)], "vg": [found("vg", "d", 20001, "http")]}
+        self.assertEqual(self.opened(body), profile.build_profile_from(inventory, self.cfg))
+        self.assertEqual(sorted(self.mgr.listeners), ["foxy/a", "foxy/b", "urn/c", "vg/d"])
+        # The fetch read every pool's status through the shell and asked for nothing else.
+        self.assertEqual(sorted(seen[1] for seen in EchoHandler.seen), sorted(STATUS_PATHS))
+        self.assertRegex(log.getvalue(),
+                         r"\Appc gateway \S+Z event=request method=GET route=sub status=200 "
+                         r"dur=\d+\.\d{3}\n\Z")
+
+    def test_subscription_needs_no_credential_and_sends_none_to_the_shell(self):
+        answer("foxy", "a")
+        self.release_ports()
+        expected = profile.build_profile_from({"foxy": [found("foxy", "a", 20001)]}, self.cfg)
+        cases = [("no credential", {}),
+                 ("wrong password", {"auth": USER.encode() + b":nope"}),
+                 ("wrong scheme", {"headers": {"Authorization": "Bearer nobody"}}),
+                 ("right credential", {"auth": CREDENTIAL})]
+        for label, kwargs in cases:
+            with self.subTest(label):
+                EchoHandler.seen.clear()
+                status, headers, body = self.quiet("GET", SUB, **kwargs)
+                self.assertEqual((status, headers.get("Content-Type")),
+                                 (200, "text/plain; charset=utf-8"))
+                self.assertNotIn("WWW-Authenticate", headers)
+                self.assertEqual(self.opened(body), expected)
+                # The shell was asked for the statuses alone, and no credential came with them.
+                self.assertEqual([seen[1] for seen in EchoHandler.seen], STATUS_PATHS)
+                self.assertFalse(any("Authorization" in seen[2] for seen in EchoHandler.seen))
+
+    def test_only_the_exact_sub_path_is_the_subscription(self):
+        answer("foxy", "a")
+        self.release_ports()
+        # A query leaves the path what it is.
+        status, headers, body = self.quiet("GET", SUB + "?refresh=1")
+        self.assertEqual(status, 200)
+        self.assertTrue(body.startswith(age_testkit.BEGIN))
+        # The directory form and anything deeper meet the credential gate like any other path.
+        for target in [SUB + "/", SUB + "/later"]:
+            with self.subTest(target):
+                EchoHandler.seen.clear()
+                status, headers, body = self.quiet("GET", target)
+                self.assertEqual((status, body), (401, b""))
+                self.assertEqual(headers.get("WWW-Authenticate"), CHALLENGE)
+                self.assertEqual(EchoHandler.seen, [])
+        # So does the path itself under any method but GET; with the credential
+        # each of them is carried to the shell with the prefix removed.
+        for method, target in [("GET", SUB + "/"), ("HEAD", SUB), ("POST", SUB), ("PUT", SUB)]:
+            with self.subTest(method=method, target=target):
+                EchoHandler.seen.clear()
+                status, headers, body = self.quiet(method, target, auth=CREDENTIAL, body=b"")
+                self.assertEqual(status, 200)
+                self.assertNotIn("WWW-Authenticate", headers)
+                self.assertEqual([(seen[0], seen[1]) for seen in EchoHandler.seen],
+                                 [(method, target[len(PREFIX) + 1:])])
+
+    def test_subscription_answer_closes_the_connection_over_an_unread_body(self):
+        answer("foxy", "a")
+        self.release_ports()
+        status, headers, body = self.quiet("GET", SUB, body=b"x")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Connection"), "close")
+
+    def test_instance_added_or_deleted_is_listed_by_the_next_fetch(self):
+        answer("foxy", "a")
+        answer("urn", "b")
+        self.release_ports()
+        self.assertEqual(self.listed(), ["foxyvpn-a", "urn-b"])
+        answer("urn", "b", "c")
+        self.assertEqual(self.listed(), ["foxyvpn-a", "urn-b", "urn-c"])
+        answer("urn", "c")
+        self.assertEqual(self.listed(), ["foxyvpn-a", "urn-c"])
+
+    def test_unreadable_pool_status_yields_502_and_no_profile(self):
+        answer("foxy", "a")
+        EchoHandler.statuses[profile.POOLS["urn"].status] = (500, {"error": "down"})
+        self.assert_refused("inventory_unapplied")
+        # A status that never answers ends at the status read's own timeout.
+        EchoHandler.statuses[profile.POOLS["urn"].status] = "hang"
+        with mock.patch.object(profile, "SHELL_TIMEOUT", 0.3):
+            elapsed = self.assert_refused("inventory_unapplied")
+        self.assertGreaterEqual(elapsed, 0.3)
+        self.assertLess(elapsed, 2)
+
+    def test_unreachable_shell_yields_502_and_no_profile(self):
+        cfg = dict(self.cfg, shell_url="http://127.0.0.1:1")
+        manager = mihomo.Mihomo(cfg)
+        self.addCleanup(manager.close)
+        port = self.start_gateway(cfg, manager).server_address[1]
+        self.assert_refused("inventory_unapplied", port)
+
+    def test_refused_reload_yields_502_until_the_controller_applies(self):
+        answer("foxy", "a")
+        self.release_ports()
+        self.assertEqual(self.listed(), ["foxyvpn-a"])
+        self.ctrl.put_status = 500
+        answer("foxy", "a", "b")
+        self.assert_refused("inventory_unapplied")
+        # The controller accepts again: the next fetch lists the new instance.
+        self.ctrl.put_status = 204
+        self.assertEqual(self.listed(), ["foxyvpn-a", "foxyvpn-b"])
+
+    def test_emptied_pool_holding_its_listeners_yields_502(self):
+        answer("foxy", "a")
+        answer("urn", "b")
+        self.release_ports()
+        self.assertEqual(self.listed(), ["foxyvpn-a", "urn-b"])
+        answer("foxy")
+        self.assert_refused("inventory_unapplied")
+        self.assertEqual(sorted(self.mgr.listeners), ["foxy/a", "urn/b"])
+        # The instance is back: the next fetch lists it again.
+        answer("foxy", "a")
+        self.assertEqual(self.listed(), ["foxyvpn-a", "urn-b"])
+
+    def test_no_manager_or_a_failing_reconcile_yields_502(self):
+        port = self.start_gateway(self.cfg, None).server_address[1]
+        self.assert_refused("no_manager", port)
+        # What the reconcile raises is named by its type alone.
+        with mock.patch.object(self.mgr, "reconcile", side_effect=RuntimeError(PASSWORD)):
+            self.assert_refused("reconcile_error_RuntimeError")
 
 
 if __name__ == "__main__":

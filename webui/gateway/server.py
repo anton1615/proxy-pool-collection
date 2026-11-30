@@ -1,11 +1,14 @@
-"""Public HTTP port of the gateway: prefix gate, Basic auth, forwarding to the shell.
+"""Public HTTP port of the gateway: prefix gate, Basic auth, subscription, forwarding to the shell.
 
 Every request meets the gate first. A target outside the grammar, or one whose
 first path segment is not the secret prefix, gets an empty 404 and no upstream
-contact. Under the prefix, a request without the Basic credential gets an
-empty 401. What passes goes to Handler._under_prefix, where routes are added
-by path; what no route claims is carried to the shell unchanged, and the
-shell's answer is carried back with its links put under the prefix.
+contact. One path under the prefix asks for no credential: the subscription,
+/<prefix>/sub, answers with the profile sealed to the owner's age key once
+mihomo has proven the pools' current inventory, and 502 when it has not. Under
+the prefix, any other request without the Basic credential gets an empty 401.
+What passes goes to Handler._under_prefix, where routes are added by path;
+what no route claims is carried to the shell unchanged, and the shell's answer
+is carried back with its links put under the prefix.
 
 The log never carries the prefix, a query, a credential, or a request line.
 """
@@ -21,6 +24,7 @@ import urllib.parse
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from . import ageenc, profile
 from .log import log_event
 # The shell's own allowlists: the gateway forwards exactly what the shell forwards.
 from server import FORWARD_REQ_HEADERS, FORWARD_RESP_HEADERS
@@ -116,7 +120,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_one_request(self):
         self._started = time.monotonic()
-        self._route, self._path = "rejected", ""
+        self._route, self._path, self._event = "rejected", "", "request"
         self.rfile.raw.deadline = self._started + self.server.header_timeout
         super().handle_one_request()
 
@@ -135,9 +139,11 @@ class Handler(BaseHTTPRequestHandler):
         target = split_target(raw)
         if target is None or not hmac.compare_digest(target[0].encode("ascii"), self.server.prefix):
             return self._send(404)
+        rest, query = target[1], target[2]
+        if rest == "sub" and self.command == "GET":
+            return self._subscription()
         if not self._authorized():
             return self._send(401, (("WWW-Authenticate", CHALLENGE),))
-        rest, query = target[1], target[2]
         self._route, self._path = "proxy", "/" + rest
         if rest == "" and not raw.partition("?")[0].endswith("/"):
             # The bare prefix names the shell's root; nothing is forwarded for it.
@@ -159,6 +165,30 @@ class Handler(BaseHTTPRequestHandler):
             if int(declared) > self.server.max_body_bytes:
                 return self._send(413)
         self._forward(method, rest, query)
+
+    def _subscription(self):
+        """The profile sealed to the owner's key, built from the instances mihomo has
+        proven; 502 when the pools' current inventory is not proven applied."""
+        self._route = "sub"
+        manager = self.server.mihomo
+        cause, proven = "no_manager", False
+        if manager is not None:
+            try:
+                proven, cause = manager.reconcile(), "inventory_unapplied"
+            except Exception as exc:
+                # The type alone: a message could carry anything.
+                cause = "reconcile_error_" + type(exc).__name__
+        if not proven:
+            # A profile that hides a missing pool or listener is worse than an error.
+            self._event = cause
+            return self._send(502)
+        found = {}
+        for inst in manager.applied.values():
+            found.setdefault(inst["pool"], []).append(inst)
+        cfg = self.server.cfg
+        sealed = ageenc.encrypt(profile.build_profile_from(found, cfg).encode("utf-8"),
+                                cfg["age_recipient"])
+        return self._send(200, (("Content-Type", "text/plain; charset=utf-8"),), sealed)
 
     def _forward(self, method, rest, query):
         """Carry the request to the shell as it is and the shell's answer back."""
@@ -204,7 +234,7 @@ class Handler(BaseHTTPRequestHandler):
         return bool(hmac.compare_digest(user, self.server.user)
                     & hmac.compare_digest(password, self.server.password))
 
-    def _send(self, code, extra=()):
+    def _send(self, code, extra=(), body=b""):
         self.send_response(code)
         for name, value in extra:
             self.send_header(name, value)
@@ -212,8 +242,9 @@ class Handler(BaseHTTPRequestHandler):
             # A body left unread would be parsed as the next request on this connection.
             self.close_connection = True
             self.send_header("Connection", "close")
-        self.send_header("Content-Length", "0")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        self.wfile.write(body)
 
     def send_response(self, code, message=None):
         # The stdlib also sends a Server header here, even with empty versions.
@@ -224,7 +255,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(name, value)
 
     def log_request(self, code, size=None, requestline=None):
-        log_event("request", self.command, self._route, code,
+        log_event(self._event, self.command, self._route, code,
                   time.monotonic() - self._started, path=self._path)
 
     def log_error(self, fmt, *args):
@@ -237,8 +268,10 @@ class Handler(BaseHTTPRequestHandler):
 class GatewayServer(ThreadingHTTPServer):
     """The public HTTP port: loopback only, capped at accept, deadline on headers."""
 
-    def __init__(self, port, cfg):
+    def __init__(self, port, cfg, mihomo=None):
         self.cfg = cfg
+        # The mihomo manager, whose applied inventory the subscription is built from.
+        self.mihomo = mihomo
         self.prefix = cfg["prefix"].encode("ascii")
         self.prefix_path = "/" + cfg["prefix"]
         self.shell_netloc = urllib.parse.urlsplit(cfg["shell_url"]).netloc
