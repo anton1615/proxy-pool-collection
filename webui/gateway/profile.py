@@ -13,7 +13,7 @@ import urllib.request
 from collections import namedtuple
 from urllib.parse import urlsplit
 
-from .log import log_skip
+from .log import log_note
 
 LOOPBACK = "127.0.0.1"
 SHELL_TIMEOUT = 5
@@ -63,7 +63,7 @@ def instances(pool, cfg):
     """
     record = POOLS.get(pool)
     if record is None:
-        log_skip(pool, None, "no_adapter")
+        log_note(pool, None, "profile_skip_no_adapter")
         return []
     url = cfg["shell_url"].rstrip("/") + record.status
     with urllib.request.urlopen(url, timeout=SHELL_TIMEOUT) as resp:
@@ -76,10 +76,10 @@ def instances(pool, cfg):
         except ValueError:
             port = None
         if not isinstance(port, int):
-            log_skip(pool, uid, "bad_port")
+            log_note(pool, uid, "profile_skip_bad_port")
             continue
         if not _valid_uid(uid):
-            log_skip(pool, uid, "bad_uid")
+            log_note(pool, uid, "profile_skip_bad_uid")
             continue
         host = parsed.hostname
         found.append({"pool": pool, "uid": uid, "type": parsed.scheme,

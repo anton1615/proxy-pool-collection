@@ -28,6 +28,7 @@ def log_event(event, method, route, status, duration, path="", pool=None, uid=No
     sys.stderr.write(line + "\n")
 
 
-def log_skip(pool, uid, reason):
-    """One line for an inventory entry left out; repr keeps an odd uid on one line."""
-    sys.stderr.write("%s event=profile_skip pool=%r uid=%r reason=%s\n" % (_stamp(), pool, uid, reason))
+def log_note(pool, uid, event):
+    """One line for an event outside a request: an instance left out, a reload
+    refused, a child that did not start. repr keeps an odd uid on one line."""
+    sys.stderr.write("%s event=%s pool=%r uid=%r\n" % (_stamp(), event, pool, uid))

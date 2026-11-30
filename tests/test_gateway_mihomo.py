@@ -102,10 +102,10 @@ def answer(pool, *uids, host="127.0.0.1"):
     Shell.bodies[profile.POOLS[pool].status] = body
 
 
-def skip_line(pool, uid, reason):
-    """A log holding exactly one profile_skip line and nothing else."""
-    return (r"\Appc gateway \S+Z event=profile_skip pool=%s uid=%s reason=%s\n\Z"
-            % (repr(pool), repr(uid), re.escape(reason)))
+def skip_line(pool, uid, event):
+    """A log holding exactly one event line and nothing else."""
+    return (r"\Appc gateway \S+Z event=%s pool=%s uid=%s\n\Z"
+            % (re.escape(event), repr(pool), repr(uid)))
 
 
 def free_port():
@@ -663,8 +663,8 @@ class ChildTest(unittest.TestCase):
         with contextlib.redirect_stderr(log):
             mgr.start()
         self.assertRegex(log.getvalue(),
-                         r"\Appc gateway \S+Z event=profile_skip pool=None uid=None "
-                         r"reason=stale_pid_left_alone pid=\d+\n\Z")
+                         r"\Appc gateway \S+Z event=stale_pid_left_alone pid=\d+ "
+                         r"pool=None uid=None\n\Z")
         self.assertIsNone(other.poll())
         # The pid file now names the gateway's own child.
         self.assertEqual(self.pid_file(cfg), mgr.proc.pid)
