@@ -83,8 +83,10 @@ KILL_REQ_GRACE = float(os.environ.get("KILL_REQ_GRACE", 30))     # 請求已送�
 PROBE_CONCURRENCY = 6
 BACKEND_READY_TIMEOUT = 30.0
 KILL_BACKENDS_GRACE = 5.0   # wait for old backends to release their ports
-RECOVERY_BACKOFF = (0.0, 15.0, 60.0, 180.0, 300.0)  # seconds between recovery attempts
-RECOVERY_STABLE_SECONDS = 300.0                     # a replacement must live this long to reset backoff
+RECOVERY_BACKOFF = (15.0, 60.0, 180.0, 300.0)  # delay before the next attempt, by attempt count
+RECOVERY_STABLE_SECONDS = 300.0                # a replacement must live this long to reset backoff
+HEAL_COOLDOWN_SECONDS = 300.0                  # per-instance minimum between token heals
+RECOVERY_PROBE_TIMEOUT = 10.0                  # bound on the pre-respawn token probe
 RESERVED_PATHS = {"register", "delete", "sub", "list-servers", "status",
                   "country", "ui-state", "favicon.ico"}
 
@@ -423,6 +425,13 @@ def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+def _serves(accounts: dict[str, Account], token: str, uid: str) -> bool:
+    """True when this token is assigned to that instance and still usable."""
+    account = accounts.get(token)
+    return (account is not None and account.state == "assigned"
+            and account.assigned_to == uid)
+
+
 def safe_name(uid: str) -> str:
     """A filesystem-safe, collision-free name for a client identifier."""
     stem = re.sub(r"[^A-Za-z0-9._-]", "_", uid)[:40] or "client"
@@ -436,7 +445,7 @@ def safe_name(uid: str) -> str:
 # timestamp: each spawn (with the caller's reason), each process exit (the
 # second it happens, with its code), what each front saw (dial refused,
 # SOCKS reply timeout, request sent but nothing came back) and each probe
-# cycle.  Recording only: how and when instances are restarted is unchanged.
+# cycle; an exit also schedules the replacement of that backend.
 
 SOCKS_REPLY_TIMEOUT = 25.0
 CLIENT_REQUEST_TIMEOUT = 60.0
@@ -601,6 +610,19 @@ class Store:
                         quota_reset=r["quota_reset"], state=r["state"],
                         assigned_to=r["assigned_to"]) for r in rows]
 
+    def account(self, token: str) -> Account | None:
+        row = self.db.execute("SELECT * FROM accounts WHERE token=?", (token,)).fetchone()
+        if row is None:
+            return None
+        return Account(token=row["token"], email=row["email"], uid=row["uid"],
+                       quota_max=row["quota_max"], quota_left=row["quota_left"],
+                       quota_reset=row["quota_reset"], state=row["state"],
+                       assigned_to=row["assigned_to"])
+
+    def probed_tokens(self) -> set[str]:
+        rows = self.db.execute("SELECT token FROM accounts WHERE quota_max > 0")
+        return {r["token"] for r in rows}
+
     def upsert_account(self, account: Account) -> None:
         self.db.execute(
             "INSERT INTO accounts(token,email,uid,quota_max,quota_left,quota_reset,state,assigned_to)"
@@ -634,9 +656,11 @@ class Store:
                           quota_reset: str) -> None:
         self.db.execute(
             "UPDATE accounts SET quota_max=?, quota_left=?, quota_reset=?,"
-            # a successful probe with quota left proves the account is alive, even if it was marked dead earlier
-            " state=CASE WHEN ?<=0 THEN 'dead'"
-            "            WHEN state='quarantined' THEN 'quarantined'"
+            # zero quota is a rotating budget, not a revocation: left<=0 must
+            # stay free (allocate_tokens filters it) so X-Quota-Reset can bring
+            # it back.  Only a failed probe means the account is really dead.
+            " state=CASE WHEN state='quarantined' THEN 'quarantined'"
+            "            WHEN ?<=0 THEN 'free'"
             "            WHEN state='dead' THEN 'free' ELSE state END WHERE token=?",
             (quota_max, quota_left, quota_reset, quota_left, token))
         self.db.commit()
@@ -1172,40 +1196,42 @@ class Wrapper:
         Fully-dead sets are left to check_rotations' rotate_tokens (full swap).
         Cooldown per uid keeps a failing backend from churn-looping.
         """
-        accounts = {a.token: a for a in self.store.accounts()}
         for inst in list(self.instances.values()):
-            # unusable = quarantined, dead, unknown, or no longer assigned to
-            # this instance (a failed swap or a successful quota probe can flip
-            # it to free)
-            dead = [t for t in inst.tokens
-                    if t not in accounts
-                    or accounts[t].state in ("dead", "quarantined")
-                    or accounts[t].assigned_to != inst.uid]
-            alive = [t for t in inst.tokens if t not in dead]
-            if not dead or not alive:
+            if time.monotonic() - self._heal_last.get(inst.uid, 0) < HEAL_COOLDOWN_SECONDS:
                 continue
-            if time.time() - self._heal_last.get(inst.uid, 0) < 300:
-                continue
-            self._heal_last[inst.uid] = time.time()
-            # dead ones are already state=dead in the store; nothing to release
-            fresh = self.allocate_tokens(inst.uid, len(dead))
-            tokens = alive + fresh
-            log(f"  {inst.uid}: {len(dead)} dead token(s), healing with {len(fresh)} fresh")
-            internal = self.store.next_port("internal_port", INTERNAL_PORT_BASE)
-            if await self.swap_backend(inst, tokens, internal, why="heal") is None:
-                for t in fresh:
-                    self.store.set_account_state(t, "free")
+            # classify, allocate and swap under one hold: a recovery that lands
+            # in between would otherwise leak its fresh tokens as assigned and
+            # let this swap reinstall the tokens recovery just rejected
+            async with self.swap_lock(inst.uid):
+                accounts = {a.token: a for a in self.store.accounts()}
+                # unusable = quarantined, dead, unknown, or no longer assigned to
+                # this instance (a failed swap or a successful quota probe can
+                # flip it to free)
+                dead = [t for t in inst.tokens if not _serves(accounts, t, inst.uid)]
+                alive = [t for t in inst.tokens if t not in dead]
+                if not dead or not alive:
+                    continue
+                self._heal_last[inst.uid] = time.monotonic()
+                # dead ones are already state=dead in the store; nothing to release
+                fresh = self.allocate_tokens(inst.uid, len(dead))
+                tokens = alive + fresh
+                log(f"  {inst.uid}: {len(dead)} dead token(s), healing with {len(fresh)} fresh")
+                internal = self.store.next_port("internal_port", INTERNAL_PORT_BASE)
+                if await self._swap_backend_locked(inst, tokens, internal, why="heal") is None:
+                    self._return_tokens(fresh)
+
+    def _return_tokens(self, tokens: list[str]) -> None:
+        """Hand freshly allocated but unused tokens back as free."""
+        for token in tokens:
+            self.store.set_account_state(token, "free")
 
     def release_tokens(self, tokens: list[str]) -> None:
+        # Freed tokens go back to the probe/allocate loop: a bandwidth-exhausted
+        # account recovers when X-Quota-Reset passes, and a revoked one is
+        # written off by the two-strike probe, not by the caller that happened
+        # to release it.  Quarantine here would strand both permanently.
         for token in tokens:
-            account = next((a for a in self.store.accounts() if a.token == token), None)
-            if account is None:
-                continue
-            # A token with no quota left was rejected by Guardian: its entitlement
-            # is gone, so quarantine it rather than handing it to the next client.
-            if account.quota_left <= 0:
-                self.store.set_account_state(token, "quarantined")
-            else:
+            if self.store.account(token) is not None:
                 self.store.set_account_state(token, "free")
 
     def pool_file(self, uid: str) -> str:
@@ -1217,9 +1243,8 @@ class Wrapper:
         # foxyvpn dies outright if the FIRST token fails the FxA oauth exchange
         # (rotation only covers Guardian rejections, not FxA errno 110), so put
         # probe-verified tokens (quota known) ahead of never-probed ones.
-        accounts = {a.token: a for a in self.store.accounts()}
-        ordered = sorted(tokens, key=lambda t: 0 if t in accounts
-                         and accounts[t].quota_max > 0 else 1)
+        probed = self.store.probed_tokens()
+        ordered = sorted(tokens, key=lambda t: 0 if t in probed else 1)
         with open(path, "w", encoding="utf-8") as fh:
             for token in ordered:
                 fh.write(token + "\n")
@@ -1352,6 +1377,12 @@ class Wrapper:
                         public_port=self.store.next_port("public_port", PUBLIC_PORT_BASE),
                         internal_port=self.store.next_port("internal_port", INTERNAL_PORT_BASE),
                         country=country, proxy=proxy, created_at=time.time())
+        state = self._recovery.pop(uid, None)      # a re-used uid starts fresh
+        if state is not None:
+            for key in ("task", "stable_task"):
+                task = state.get(key)
+                if task is not None:
+                    task.cancel()
         tokens = self.allocate_tokens(uid, TOKENS_PER_INSTANCE)
         if len(tokens) < TOKENS_PER_INSTANCE:
             log(f"  {uid}: only {len(tokens)} free account(s) available")
@@ -1359,14 +1390,7 @@ class Wrapper:
         self.store.put_instance(inst)
 
         async with self.swap_lock(uid):
-            front = Front(self.args.bind_host, inst.public_port, inst.uid)
-            await front.start()
-            inst.front = front
-
-            backend = self.spawn_backend(inst, tokens, inst.internal_port, why="create")
-            inst.backend = backend
-            if await self.wait_ready(inst.internal_port):
-                front.point_at(("127.0.0.1", inst.internal_port))
+            if await self._bind_locked(inst, tokens, why="create"):
                 log(f"  {uid}: ready on {self.args.bind_host}:{inst.public_port} "
                     f"({len(tokens)} accounts)")
             else:
@@ -1374,11 +1398,22 @@ class Wrapper:
             self.instances[uid] = inst
         return inst
 
+    async def _bind_locked(self, inst: Instance, tokens: list[str], why: str) -> bool:
+        """Point a fresh front at a fresh backend; caller holds the swap lock."""
+        front = Front(self.args.bind_host, inst.public_port, inst.uid)
+        await front.start()
+        inst.front = front
+        inst.backend = self.spawn_backend(inst, tokens, inst.internal_port, why)
+        if await self.wait_ready(inst.internal_port, BACKEND_READY_TIMEOUT):
+            front.point_at(("127.0.0.1", inst.internal_port))
+            return True
+        return False
+
     async def delete_instance(self, uid: str) -> bool:
-        inst = self.instances.get(uid) or self.store.instance(uid)
-        if inst is None:
-            return False
         async with self.swap_lock(uid):
+            inst = self.instances.get(uid) or self.store.instance(uid)
+            if inst is None:
+                return False
             if inst.front is not None:
                 await inst.front.close()
             if inst.backend is not None:
@@ -1386,6 +1421,12 @@ class Wrapper:
             self.release_tokens(inst.tokens)
             self.store.delete_instance(uid)
             self.instances.pop(uid, None)
+            state = self._recovery.pop(uid, None)
+            if state is not None:
+                for key in ("task", "stable_task"):
+                    task = state.get(key)
+                    if task is not None:
+                        task.cancel()
             with contextlib.suppress(OSError):
                 os.remove(self.pool_file(uid))
         log(f"  {uid}: deleted, {len(inst.tokens)} account(s) released")
@@ -1430,8 +1471,7 @@ class Wrapper:
         if replaced is not None:
             self.release_tokens(replaced)
         else:
-            for token in tokens:
-                self.store.set_account_state(token, "free")
+            self._return_tokens(tokens)
         return replaced is not None
 
     # -- rotation policy ----------------------------------------------------
@@ -1448,9 +1488,7 @@ class Wrapper:
                              if t in accounts), default=0)
                 limit = max((accounts[t].quota_max for t in inst.tokens
                              if t in accounts), default=0)
-                any_alive = any(accounts[t].state == "assigned"
-                                and accounts[t].assigned_to == inst.uid
-                                for t in inst.tokens if t in accounts)
+                any_alive = any(_serves(accounts, t, inst.uid) for t in inst.tokens)
                 if not any_alive or (limit and best < limit * ROTATE_QUOTA_FRACTION):
                     why = "all tokens dead" if not any_alive else f"quota low ({best}/{limit})"
                     log(f"  {inst.uid}: {why}, rotating accounts")
@@ -1462,10 +1500,16 @@ class Wrapper:
     async def supervise(self) -> None:
         """Restart a backend that died, and adopt the ones that are alive."""
         for inst in list(self.instances.values()):
-            if inst.backend is not None and not inst.backend.alive():
-                log(f"  {inst.uid}: foxyvpn exited, restarting")
+            if inst.backend is None or inst.backend.alive():
+                continue
+            log(f"  {inst.uid}: foxyvpn exited, restarting")
+            async with self.swap_lock(inst.uid):
+                if self.instances.get(inst.uid) is not inst:
+                    continue        # deleted while this loop waited
+                if inst.backend is not None and inst.backend.alive():
+                    continue        # an exit recovery already replaced it
                 internal = self.store.next_port("internal_port", INTERNAL_PORT_BASE)
-                await self.swap_backend(inst, inst.tokens, internal, why="supervise")
+                await self._swap_backend_locked(inst, inst.tokens, internal, why="supervise")
 
     def schedule_recovery(self, inst: Instance) -> None:
         """Queue one recovery per instance after an unexpected backend exit."""
@@ -1476,8 +1520,9 @@ class Wrapper:
             return
         if self.instances.get(inst.uid) is not inst:
             return
-        if time.monotonic() < state["next_at"]:
-            return
+        stable = state.pop("stable_task", None)
+        if stable is not None:
+            stable.cancel()          # this exit invalidates the previous horizon
         state["task"] = asyncio.create_task(self._recover(inst, state))
 
     async def _recover(self, inst: Instance, state: dict) -> None:
@@ -1486,12 +1531,16 @@ class Wrapper:
                 delay = state["next_at"] - time.monotonic()
                 if delay > 0:
                     await asyncio.sleep(delay)
-                ok, degraded = await self._recover_once(inst)
+                try:
+                    ok, degraded = await self._recover_once(inst)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"  {inst.uid}: recovery attempt failed: {exc!r}")
+                    ok, degraded = False, False
                 state["attempts"] += 1
-                step = min(state["attempts"], len(RECOVERY_BACKOFF) - 1)
-                state["next_at"] = time.monotonic() + RECOVERY_BACKOFF[step]
+                delay = RECOVERY_BACKOFF[min(state["attempts"], len(RECOVERY_BACKOFF)) - 1]
+                state["next_at"] = time.monotonic() + delay
                 EVENTS.emit("recovery", uid=inst.uid, attempt=state["attempts"],
-                            ok=ok, degraded=degraded, delay=RECOVERY_BACKOFF[step])
+                            ok=ok, degraded=degraded, delay=delay)
                 if ok:
                     self._reset_backoff_when_stable(inst, state)
                     return
@@ -1513,7 +1562,7 @@ class Wrapper:
             if inst.backend is backend and backend is not None and backend.alive():
                 state["attempts"] = 0
                 state["next_at"] = 0.0
-        asyncio.create_task(check())
+        state["stable_task"] = asyncio.create_task(check())
 
     async def _recover_once(self, inst: Instance) -> tuple[bool, bool]:
         async with self.swap_lock(inst.uid):
@@ -1523,10 +1572,13 @@ class Wrapper:
                 return True, False          # a rotate or restore already won
             tokens, fresh, degraded = await self.refresh_instance_tokens(inst)
             internal = self.store.next_port("internal_port", INTERNAL_PORT_BASE)
-            replaced = await self._swap_backend_locked(inst, tokens, internal, why="recover")
+            try:
+                replaced = await self._swap_backend_locked(inst, tokens, internal, why="recover")
+            except BaseException:
+                self._return_tokens(fresh)
+                raise
             if replaced is None:
-                for token in fresh:
-                    self.store.set_account_state(token, "free")
+                self._return_tokens(fresh)
             return replaced is not None, degraded
 
     async def refresh_instance_tokens(self, inst: Instance) -> tuple[list[str], list[str], bool]:
@@ -1536,26 +1588,22 @@ class Wrapper:
         behind a small semaphore so five tokens fit the recovery budget; an
         unusable token is whatever the same probe rules mark dead, quarantined
         or no longer assigned to this instance."""
-        semaphore = asyncio.Semaphore(2)
+        snapshot = {a.token: a for a in self.store.accounts()}
+        candidates = [t for t in inst.tokens if _serves(snapshot, t, inst.uid)]
+        semaphore = asyncio.Semaphore(TOKENS_PER_INSTANCE)
 
-        async def probe(token: str) -> str | None:
+        async def probe(token: str) -> None:
             async with semaphore:
-                account = next((a for a in self.store.accounts() if a.token == token), None)
-                if account is None:
-                    return None
-                await self.probe_account(account)
-                account = next((a for a in self.store.accounts() if a.token == token), None)
-                if (account is None or account.state != "assigned"
-                        or account.assigned_to != inst.uid):
-                    return None
-                return token
+                await self.probe_account(snapshot[token])
 
         try:
-            probed = await asyncio.gather(*(probe(t) for t in inst.tokens))
+            await asyncio.wait_for(asyncio.gather(*(probe(t) for t in candidates)),
+                                   timeout=RECOVERY_PROBE_TIMEOUT)
         except Exception as exc:  # noqa: BLE001
             log(f"  {inst.uid}: token refresh probe failed: {exc!r}")
             return list(inst.tokens), [], True
-        survivors = [t for t in probed if t]
+        after = {a.token: a for a in self.store.accounts()}
+        survivors = [t for t in inst.tokens if _serves(after, t, inst.uid)]
         missing = TOKENS_PER_INSTANCE - len(survivors)
         fresh = self.allocate_tokens(inst.uid, missing) if missing > 0 else []
         degraded = missing > len(fresh)
@@ -1564,12 +1612,11 @@ class Wrapper:
         return survivors + fresh, fresh, degraded
 
     async def watch_backends(self) -> None:
-        """Note each backend exit the second it happens.
+        """Record each backend exit the second it happens and recover it.
 
-        supervise() only looks once per poll interval; by then the exact
-        exit time and status are all there is to explain the gap.  poll()
-        reaps the child and Popen keeps the status, so supervise still sees
-        the same dead process.  Recording only: restart timing is unchanged."""
+        The exit record keeps the exact time and code; schedule_recovery
+        replaces the backend without waiting for the next poll tick.
+        supervise() stays as the safety net."""
         while True:
             await asyncio.sleep(EXIT_POLL_SECONDS)
             for inst in list(self.instances.values()):
@@ -1645,23 +1692,19 @@ class Wrapper:
             self._restoring.discard(inst.uid)
 
     async def _restore_locked(self, inst: Instance) -> Instance | None:
+        tracked = self.instances.get(inst.uid)
+        if tracked is not None:
+            return tracked
+        if self.store.instance(inst.uid) is None:
+            return None                 # deleted while this restore waited
         accounts = {a.token: a for a in self.store.accounts()}
         # probe_quota above just marked revoked tokens dead; drop them
         # from the restored set and top up with verified-free accounts
-        tokens = [t for t in inst.tokens
-                  if t in accounts and accounts[t].state == "assigned"
-                  and accounts[t].assigned_to == inst.uid]
+        tokens = [t for t in inst.tokens if _serves(accounts, t, inst.uid)]
         missing = TOKENS_PER_INSTANCE - len(tokens)
         if missing > 0:
             tokens += self.allocate_tokens(inst.uid, missing)
-        front = Front(self.args.bind_host, inst.public_port, inst.uid)
-        await front.start()
-        inst.front = front
-        backend = self.spawn_backend(inst, tokens, inst.internal_port, why="restore")
-        inst.backend = backend
-        if await self.wait_ready(inst.internal_port):
-            front.point_at(("127.0.0.1", inst.internal_port))
-        else:
+        if not await self._bind_locked(inst, tokens, why="restore"):
             log(f"  {inst.uid}: foxyvpn did not come up")
         inst.tokens = tokens
         self.store.put_instance(inst)

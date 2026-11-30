@@ -326,15 +326,25 @@ class RestartWindowTest(unittest.TestCase):
 
     def test_kill_our_backends_waits_for_the_port(self):
         port = free_port()
-        code = ("import socket, time\n"
+        marker = os.path.join(self._tmp.name, "graceful")
+        code = ("import os, signal, socket, sys, time\n"
+                "if os.fork():\n"
+                "    raise SystemExit(0)\n"
+                "def bye(*_):\n"
+                "    time.sleep(0.3)\n"
+                f"    open({marker!r}, 'w').write('term')\n"
+                "    sys.exit(0)\n"
+                "signal.signal(signal.SIGTERM, bye)\n"
                 "s = socket.socket()\n"
                 "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
                 f"s.bind(('127.0.0.1', {port}))\n"
                 "s.listen(1)\n"
-                "time.sleep(30)\n")
-        holder = subprocess.Popen(
-            [sys.executable, "-c", code, "foxyvpn", str(self.h.wrapper.args.pool_dir)])
-        self.addCleanup(lambda: holder.poll() is None and holder.kill())
+                "while True: time.sleep(0.05)\n")
+        # an orphan: its /proc entry vanishes the moment it exits
+        subprocess.Popen(
+            [sys.executable, "-c", code, "foxyvpn",
+             str(self.h.wrapper.args.pool_dir)]).wait()
+        self.addCleanup(self.h.wrapper.kill_our_backends)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:     # wait until the port is held
             try:
@@ -342,9 +352,11 @@ class RestartWindowTest(unittest.TestCase):
                     break
             except OSError:
                 time.sleep(0.05)
+        started = time.monotonic()
         self.h.wrapper.kill_our_backends()
-        self.assertIsNotNone(holder.poll())    # waited for the process to die ...
-        with socket.socket() as probe:         # ... and freed its port right away
+        self.assertLess(time.monotonic() - started, 2.0)   # the wait ended on its own
+        self.assertTrue(os.path.exists(marker))            # SIGTERM, not SIGKILL
+        with socket.socket() as probe:
             probe.bind(("127.0.0.1", port))
 
 

@@ -5,7 +5,6 @@ tick), with the freshest usable tokens, under a per-instance swap lock.
 """
 
 import asyncio
-import os
 import textwrap
 import time
 import unittest
@@ -37,6 +36,18 @@ ALWAYS_CRASH_BACKEND = textwrap.dedent("""\
     sys.exit(1)
 """)
 
+SELFDESTRUCT_BACKEND = textwrap.dedent("""\
+    import socket, sys, time
+    i = sys.argv.index("--listen")
+    host, port = sys.argv[i + 1].rsplit(":", 1)
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((host, int(port)))
+    s.listen(8)
+    time.sleep(0.5)
+    sys.exit(1)
+""")
+
 
 class RecoveryHarness:
     def __init__(self, case, backend_source):
@@ -47,7 +58,7 @@ class RecoveryHarness:
         case.addCleanup(self.h.wrapper.store.db.close)
         self.w = self.h.w
         self.wrapper = self.h.wrapper
-        self.w.RECOVERY_BACKOFF = (0.0, 0.6, 0.6, 0.6)
+        self.w.RECOVERY_BACKOFF = (0.6, 0.6, 0.6)
         self.w.RECOVERY_STABLE_SECONDS = 0.6
         self.w.BACKEND_READY_TIMEOUT = 0.4
         self._tasks = []
@@ -77,16 +88,23 @@ class RecoveryHarness:
         for token in tokens:
             self.wrapper.store.set_account_state(token, "free")
 
-    def instance(self, uid="client-a", tokens=("t1", "t2", "t3", "t4", "t5")):
+    async def instance(self, uid="client-a", tokens=("t1", "t2", "t3", "t4", "t5")):
         self.seed_free(tokens)
-        inst = self.w.Instance(uid=uid, public_port=20000, internal_port=free_port())
+        inst = self.w.Instance(uid=uid, public_port=free_port(), internal_port=free_port())
         for token in tokens:
             self.wrapper.store.set_account_state(token, "assigned", uid)
         inst.tokens = list(tokens)
+        front = self.w.Front("127.0.0.1", inst.public_port, uid)
+        await front.start()
+        inst.front = front
+        self._tasks.append(asyncio.create_task(self._noop()))
         inst.backend = self.wrapper.spawn_backend(inst, inst.tokens, inst.internal_port, why="test")
         self.wrapper.instances[uid] = inst
         self.wrapper.store.put_instance(inst)
         return inst
+
+    async def _noop(self):
+        return None
 
     def spawns(self, why=None):
         events = [e for e in read_events(self.h.events_path) if e["ev"] == "spawn"]
@@ -103,7 +121,7 @@ class RecoveryHarness:
 class ExitRecoveryTest(unittest.IsolatedAsyncioTestCase):
     async def test_exit_is_replaced_without_waiting_for_the_tick(self):
         r = RecoveryHarness(self, CRASH_ONCE_BACKEND)
-        inst = r.instance()
+        inst = await r.instance()
         r.watch()
         started = time.monotonic()
         while time.monotonic() - started < 5:
@@ -116,10 +134,13 @@ class ExitRecoveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertLess(time.monotonic() - started, 3.0)
         self.assertEqual(len(r.spawns("recover")), 1, "one crash, one replacement")
         self.assertTrue(inst.backend.alive())
+        # the public port follows the replacement, so connected clients keep a
+        # working listener instead of the dead backend
+        self.assertEqual(inst.front.backend, ("127.0.0.1", inst.internal_port))
 
     async def test_repeated_exits_back_off(self):
         r = RecoveryHarness(self, ALWAYS_CRASH_BACKEND)
-        r.instance()
+        await r.instance()
         r.watch()
         observed = []
         started = time.monotonic()
@@ -134,18 +155,57 @@ class ExitRecoveryTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_replaced_instance_is_not_touched(self):
         r = RecoveryHarness(self, CRASH_ONCE_BACKEND)
-        inst = r.instance()
+        inst = await r.instance()
+        deadline = time.monotonic() + 5      # let the original take the crash branch
+        while inst.backend.alive():
+            if time.monotonic() > deadline:
+                self.fail("fake backend never crashed")
+            await asyncio.sleep(0.02)
         r.wrapper.schedule_recovery(inst)      # task queues, has not run yet
-        replacement = r.wrapper.spawn_backend(
+        inst.backend = r.wrapper.spawn_backend(
             inst, inst.tokens, free_port(), why="rotate")
-        inst.backend = replacement
         await asyncio.sleep(1.0)
         self.assertEqual(r.spawns("recover"), [])
         self.assertTrue(inst.backend.alive())
 
+    async def test_exit_inside_the_backoff_rung_is_retried(self):
+        r = RecoveryHarness(self, SELFDESTRUCT_BACKEND)
+        await r.instance()
+        r.watch()
+        observed = []
+        started = time.monotonic()
+        while time.monotonic() - started < 4.0:
+            n = len(r.spawns("recover"))
+            if n > len(observed):
+                observed.extend([time.monotonic() - started] * (n - len(observed)))
+            await asyncio.sleep(0.05)
+        self.assertGreaterEqual(len(observed), 2, "a replacement that dies must be retried")
+        self.assertGreaterEqual(observed[1] - observed[0], 0.5)   # second rung, not 0 s
+        events = [e for e in read_events(r.h.events_path) if e["ev"] == "recovery"]
+        self.assertGreaterEqual(max(e["attempt"] for e in events), 2)
+
+    async def test_recovery_exception_is_evented_and_retried(self):
+        r = RecoveryHarness(self, LISTENING_BACKEND)
+        inst = await r.instance()
+        inst.backend.stop()
+        state = {"attempts": 0, "next_at": 0.0, "task": None}
+        calls = {"n": 0}
+
+        async def boom(inst_):
+            calls["n"] += 1
+            raise OSError(28, "No space left on device")
+        r.wrapper._recover_once = boom
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(r.wrapper._recover(inst, state), 0.5)
+        recovered = [e for e in read_events(r.h.events_path) if e["ev"] == "recovery"]
+        self.assertTrue(recovered)
+        self.assertFalse(recovered[0]["ok"])
+        self.assertGreaterEqual(calls["n"], 1)
+
     async def test_deleted_instance_is_not_resurrected(self):
         r = RecoveryHarness(self, CRASH_ONCE_BACKEND)
-        inst = r.instance()
+        inst = await r.instance()
+        inst.backend.stop()                    # the exit that schedules recovery
         r.wrapper.schedule_recovery(inst)
         r.wrapper.instances.pop(inst.uid)
         await asyncio.sleep(1.0)
@@ -157,13 +217,16 @@ class TokenRefreshTest(unittest.IsolatedAsyncioTestCase):
     async def test_dead_tokens_are_replaced_before_respawn(self):
         r = RecoveryHarness(self, LISTENING_BACKEND)
         r.seed_free([f"f{i}" for i in range(1, 9)])
-        inst = r.instance()
+        inst = await r.instance()
         r.wrapper.store.set_account_state("t2", "dead")
         r.wrapper.store.set_account_state("t4", "dead")
         tokens, fresh, degraded = await r.wrapper.refresh_instance_tokens(inst)
         self.assertEqual(len(tokens), 5)
+        self.assertNotIn("t2", tokens)
+        self.assertNotIn("t4", tokens)
         self.assertEqual(sorted(t for t in tokens if t in ("t1", "t3", "t5")),
                          ["t1", "t3", "t5"])
+        self.assertEqual(sorted(fresh), sorted(set(tokens) - {"t1", "t3", "t5"}))
         self.assertEqual(len(fresh), 2)
         self.assertFalse(degraded)
         accounts = {a.token: a for a in r.wrapper.store.accounts()}
@@ -171,19 +234,65 @@ class TokenRefreshTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((accounts[token].state, accounts[token].assigned_to),
                              ("assigned", inst.uid))
 
+    async def test_zero_quota_token_is_reusable_after_reset(self):
+        r = RecoveryHarness(self, LISTENING_BACKEND)
+        r.seed_free(["x1"])
+        inst = await r.instance()
+        r.wrapper.store.set_account_quota("x1", 100, 0, "")
+        r.wrapper.store.quarantine_dead()
+        self.assertEqual(r.wrapper.allocate_tokens("other", 1), [])
+        r.wrapper.store.set_account_quota("x1", 100, 40, "")
+        self.assertEqual(r.wrapper.allocate_tokens("other", 1), ["x1"])
+
+    async def test_release_returns_tokens_to_the_probe_loop(self):
+        r = RecoveryHarness(self, LISTENING_BACKEND)
+        r.seed_free(["u1", "p1"])
+        inst = await r.instance(tokens=("t1",))
+        # unprobed and bandwidth-exhausted alike: neither is a revocation, and
+        # quarantined tokens are never probed again
+        r.wrapper.store.set_account_quota("u1", 50, 0, "")
+        r.wrapper.store.set_account_state("u1", "assigned", inst.uid)
+        r.wrapper.release_tokens(["u1", "p1"])
+        accounts = {a.token: a for a in r.wrapper.store.accounts()}
+        self.assertEqual(accounts["u1"].state, "free")
+        self.assertEqual(accounts["p1"].state, "free")
+
+    async def test_probe_revocation_swaps_before_respawn(self):
+        r = RecoveryHarness(self, LISTENING_BACKEND)
+        r.seed_free(["f1"])
+        inst = await r.instance()
+        probed = []
+
+        async def revoke(account):
+            probed.append(account.token)
+            if account.token == "t3":
+                r.wrapper.store.set_account_state("t3", "dead")
+        r.wrapper.probe_account = revoke
+        tokens, fresh, degraded = await r.wrapper.refresh_instance_tokens(inst)
+        self.assertEqual(sorted(probed), ["t1", "t2", "t3", "t4", "t5"])
+        self.assertNotIn("t3", tokens)
+        self.assertIn("f1", fresh)
+        self.assertFalse(degraded)
+
     async def test_empty_free_pool_degrades_but_respawns(self):
         r = RecoveryHarness(self, LISTENING_BACKEND)
-        inst = r.instance()
+        inst = await r.instance()
         r.wrapper.store.set_account_state("t2", "dead")
         tokens, fresh, degraded = await r.wrapper.refresh_instance_tokens(inst)
         self.assertTrue(degraded)
         self.assertEqual(fresh, [])
         self.assertEqual(len(tokens), 4)       # survivors still serve
+        inst.backend.stop()
+        ok, recon_degraded = await r.wrapper._recover_once(inst)
+        self.assertTrue(ok)
+        self.assertTrue(recon_degraded)
+        self.assertEqual(len(r.spawns("recover")), 1)
+        self.assertEqual(len(inst.tokens), 4)
 
     async def test_failed_swap_returns_fresh_tokens_to_free(self):
         r = RecoveryHarness(self, LISTENING_BACKEND)
         r.seed_free(["f1", "f2"])
-        inst = r.instance(tokens=("t1", "t2", "t3"))
+        inst = await r.instance(tokens=("t1", "t2", "t3"))
         r.wrapper.store.set_account_state("t2", "dead")
 
         async def failing_swap(inst_, tokens_, port_, why=""):
@@ -200,7 +309,7 @@ class TokenRefreshTest(unittest.IsolatedAsyncioTestCase):
 class SwapLockTest(unittest.IsolatedAsyncioTestCase):
     async def test_lock_serializes_and_does_not_deadlock(self):
         r = RecoveryHarness(self, LISTENING_BACKEND)
-        inst = r.instance()
+        inst = await r.instance()
         r.wrapper.store.set_account_state("t2", "dead")
 
         async def work():
@@ -211,7 +320,11 @@ class SwapLockTest(unittest.IsolatedAsyncioTestCase):
         lock = r.wrapper.swap_lock(inst.uid)
         await lock.acquire()
         task = asyncio.create_task(work())
-        await asyncio.sleep(0.15)
+        for _ in range(50):
+            if task.done() or r.spawns("rotate"):
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(r.spawns("rotate"), [], "swap must wait for the instance lock")
         self.assertFalse(task.done(), "swap must wait for the instance lock")
         lock.release()
         replaced = await asyncio.wait_for(task, 5)
@@ -220,7 +333,7 @@ class SwapLockTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_recover_once_completes_under_its_lock(self):
         r = RecoveryHarness(self, LISTENING_BACKEND)
-        inst = r.instance()
+        inst = await r.instance()
         r.wrapper.store.set_account_state("t2", "dead")
         inst.backend.stop()
         ok = await asyncio.wait_for(r.wrapper._recover_once(inst), 5)

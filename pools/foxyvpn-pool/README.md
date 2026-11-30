@@ -234,7 +234,7 @@ $ jq -c 'select(.uid=="laptop")' events.jsonl
 $ tail -n 50 logs/laptop-*.log
 ```
 
-Both rotate at a few MB; the previous tail stays as `.1`.
+The backend logs keep a 256 KiB tail as `.log.1`; `events.jsonl` rotates at 5 MiB and keeps the whole previous file as `.1`.
 
 ### Recovery on exit
 
