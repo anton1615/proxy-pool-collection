@@ -1,0 +1,23 @@
+{
+  "_about": "Copy to a file outside the checkout, replace every placeholder, and point PPC_GATEWAY_CONFIG at that file; the gateway refuses to start on these values. prefix and vless_uuid are two different UUIDs. age_recipient is the owner's age public key. shell_url is the reverse-proxy shell (scheme, host, port). public_host and public_port are the public address the subscription points at. http_port and relay_port are the two loopback ports that Funnel feeds.",
+  "prefix": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "vless_uuid": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+  "basic_user": "REPLACE_ME",
+  "basic_pass": "REPLACE_ME",
+  "age_recipient": "REPLACE_ME",
+  "shell_url": "http://example.com",
+  "public_host": "your Funnel hostname",
+  "public_port": 443,
+  "http_port": 17878,
+  "relay_port": 17879,
+  "state_dir": "REPLACE_ME",
+  "mihomo_bin": "REPLACE_ME",
+  "controller_port": 17880,
+  "listener_port_base": 17881,
+  "listener_port_max": 17980,
+  "http_max_connections": 32,
+  "relay_max_connections": 64,
+  "header_timeout": 10,
+  "idle_timeout": 900,
+  "max_body_bytes": 1048576
+}

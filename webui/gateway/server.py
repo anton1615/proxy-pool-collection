@@ -1,0 +1,211 @@
+"""Public HTTP port of the gateway: prefix gate, Basic auth, bounded connections.
+
+Every request meets the gate first. A target outside the grammar, or one whose
+first path segment is not the secret prefix, gets an empty 404 and no upstream
+contact. Under the prefix, a request without the Basic credential gets an
+empty 401. What passes goes to Handler._under_prefix, where routes are added
+by path.
+
+The log never carries the prefix, a query, a credential, or a request line.
+"""
+import base64
+import hmac
+import io
+import socket
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+LOOPBACK = "127.0.0.1"
+SAFE_HEADERS = (("Referrer-Policy", "no-referrer"),
+                ("X-Content-Type-Options", "nosniff"),
+                ("Cache-Control", "no-store"))
+CHALLENGE = 'Basic realm="ppc", charset="UTF-8"'
+
+
+def split_target(target):
+    """Split a request target into (first segment, rest, query), or None.
+
+    None for a target outside the grammar: not origin-form, not ASCII, a
+    percent-encoded path, or an empty, "." or ".." path segment. The query
+    is never decoded here, so it may carry percents. One trailing slash is
+    the directory form and is kept. The pieces are what gets forwarded;
+    nothing is parsed a second time.
+    """
+    if not target.startswith("/") or not target.isascii():
+        return None
+    path, _, query = target.partition("?")
+    if "%" in path:
+        return None
+    segments = path[1:].split("/")
+    directory = segments[-1] == ""
+    if directory:
+        segments.pop()
+    if not segments or any(seg in ("", ".", "..") for seg in segments):
+        return None
+    rest = "/".join(segments[1:])
+    if directory and rest:
+        rest += "/"
+    return segments[0], rest, query
+
+
+def log_event(event, method, route, status, duration, path="", pool=None, uid=None):
+    """Write one stderr line; the only place a log line is formatted.
+
+    A proxy line carries the forwarded path (prefix stripped, query dropped)
+    and a relay line the pool and uid; the other routes carry neither.
+    """
+    now = datetime.now(timezone.utc)
+    line = "ppc gateway %s.%03dZ event=%s method=%s route=%s status=%s dur=%.3f" % (
+        now.strftime("%Y-%m-%dT%H:%M:%S"), now.microsecond // 1000,
+        event, method or "-", route, status, duration)
+    if route == "proxy":
+        line += " path=" + path
+    elif route == "relay":
+        line += " pool=%s uid=%s" % (pool, uid)
+    sys.stderr.write(line + "\n")
+
+
+class _DeadlineIO(socket.SocketIO):
+    """Socket reader that arms the remaining header time before every recv."""
+
+    def __init__(self, sock):
+        super().__init__(sock, "r")
+        self.sock = sock
+        self.deadline = None
+
+    def readinto(self, b):
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("header deadline")
+            self.sock.settimeout(remaining)
+        return super().readinto(b)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = ""
+    sys_version = ""
+    error_message_format = ""
+
+    def setup(self):
+        super().setup()
+        self.rfile.close()
+        self.rfile = io.BufferedReader(_DeadlineIO(self.connection))
+
+    def handle_one_request(self):
+        self._started = time.monotonic()
+        self._route, self._path = "rejected", ""
+        self.rfile.raw.deadline = self._started + self.server.header_timeout
+        super().handle_one_request()
+
+    def parse_request(self):
+        try:
+            return super().parse_request()
+        finally:
+            # Headers are in: the body and the response run without their deadline.
+            self.rfile.raw.deadline = None
+            self.connection.settimeout(self.timeout)
+
+    def _dispatch(self):
+        # The stdlib collapses a leading // in self.path before any handler
+        # runs, so the target comes from the raw request line.
+        target = split_target(self.raw_requestline.split()[1].decode("iso-8859-1"))
+        if target is None or not hmac.compare_digest(target[0].encode("ascii"), self.server.prefix):
+            return self._send(404)
+        if not self._authorized():
+            return self._send(401, (("WWW-Authenticate", CHALLENGE),))
+        rest, query = target[1], target[2]
+        self._route, self._path = "proxy", "/" + rest
+        self._under_prefix(self.command, rest, query)
+
+    do_GET = do_HEAD = do_POST = do_PUT = _dispatch
+
+    def _under_prefix(self, method, rest, query):
+        """A request that passed the gate. Routes are added here, by path."""
+        declared = self.headers.get("Content-Length")
+        if declared is not None:
+            if not (declared.isascii() and declared.isdigit()):
+                return self._send(400)
+            if int(declared) > self.server.max_body_bytes:
+                return self._send(413)
+        # No route claimed the request: nothing upstream answers it.
+        self._send(502)
+
+    def _authorized(self):
+        scheme, _, encoded = self.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() != "basic":
+            return False
+        try:
+            user, colon, password = base64.b64decode(encoded.strip(), validate=True).partition(b":")
+        except ValueError:  # binascii.Error is a ValueError
+            return False
+        if not (colon and user and password):
+            return False
+        return bool(hmac.compare_digest(user, self.server.user)
+                    & hmac.compare_digest(password, self.server.password))
+
+    def _send(self, code, extra=()):
+        self.send_response(code)
+        for name, value in extra:
+            self.send_header(name, value)
+        if self.headers.get("Transfer-Encoding") or self.headers.get("Content-Length", "0") != "0":
+            # A body left unread would be parsed as the next request on this connection.
+            self.close_connection = True
+            self.send_header("Connection", "close")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def send_response(self, code, message=None):
+        # The stdlib also sends a Server header here, even with empty versions.
+        self.log_request(code)
+        self.send_response_only(code, message)
+        self.send_header("Date", self.date_time_string())
+        for name, value in SAFE_HEADERS:
+            self.send_header(name, value)
+
+    def log_request(self, code, size=None, requestline=None):
+        log_event("request", self.command, self._route, code,
+                  time.monotonic() - self._started, path=self._path)
+
+    def log_error(self, fmt, *args):
+        pass
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+class GatewayServer(ThreadingHTTPServer):
+    """The public HTTP port: loopback only, capped at accept, deadline on headers."""
+
+    def __init__(self, port, cfg):
+        self.cfg = cfg
+        self.prefix = cfg["prefix"].encode("ascii")
+        self.user = cfg["basic_user"].encode("utf-8")
+        self.password = cfg["basic_pass"].encode("utf-8")
+        self.max_connections = cfg["http_max_connections"]
+        self.header_timeout = cfg["header_timeout"]
+        self.max_body_bytes = cfg["max_body_bytes"]
+        self.live = 0
+        self._lock = threading.Lock()
+        super().__init__((LOOPBACK, port), Handler)
+
+    def process_request(self, request, client_address):
+        with self._lock:
+            over = self.live >= self.max_connections
+            if not over:
+                self.live += 1
+        if over:
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._lock:
+                self.live -= 1
