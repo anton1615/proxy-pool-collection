@@ -76,6 +76,8 @@ class BackendExitTest(unittest.TestCase):
             inst = h.w.Instance(uid="client-a", public_port=20000, internal_port=43000)
             inst.backend = h.wrapper.spawn_backend(inst, [], 43000, why="test")
             h.wrapper.instances[inst.uid] = inst
+            # recording only: recovery would swap inst.backend mid-watch
+            h.wrapper.schedule_recovery = lambda inst: None
 
             async def watch():
                 task = asyncio.create_task(h.wrapper.watch_backends())
