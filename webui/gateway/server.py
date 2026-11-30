@@ -15,13 +15,13 @@ import http.client
 import io
 import re
 import socket
-import sys
 import threading
 import time
 import urllib.parse
-from datetime import datetime, timezone
+
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from .log import log_event
 # The shell's own allowlists: the gateway forwards exactly what the shell forwards.
 from server import FORWARD_REQ_HEADERS, FORWARD_RESP_HEADERS
 
@@ -62,23 +62,6 @@ def split_target(target):
     if directory and rest:
         rest += "/"
     return segments[0], rest, query
-
-
-def log_event(event, method, route, status, duration, path="", pool=None, uid=None):
-    """Write one stderr line; the only place a log line is formatted.
-
-    A proxy line carries the forwarded path (prefix stripped, query dropped)
-    and a relay line the pool and uid; the other routes carry neither.
-    """
-    now = datetime.now(timezone.utc)
-    line = "ppc gateway %s.%03dZ event=%s method=%s route=%s status=%s dur=%.3f" % (
-        now.strftime("%Y-%m-%dT%H:%M:%S"), now.microsecond // 1000,
-        event, method or "-", route, status, duration)
-    if route == "proxy":
-        line += " path=" + path
-    elif route == "relay":
-        line += " pool=%s uid=%s" % (pool, uid)
-    sys.stderr.write(line + "\n")
 
 
 def forward_headers(hdrs, prefix_path):
