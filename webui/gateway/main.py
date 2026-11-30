@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Start the public gateway: load the config, bind both loopback ports, serve.
+"""Start the public gateway: load the config, bind both loopback ports, bring
+mihomo up, serve.
 
 Usage: PPC_GATEWAY_CONFIG=/path/outside/the/checkout python3 webui/gateway/main.py
 """
 import os
+import signal
 import socket
 import sys
 
@@ -13,6 +15,7 @@ if __package__ in (None, ""):
     __package__ = "gateway"
 
 from . import config
+from .mihomo import Mihomo
 from .server import LOOPBACK, GatewayServer
 
 
@@ -31,6 +34,10 @@ def start(cfg):
     return http, relay
 
 
+def _interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
 def main():
     path = os.environ.get("PPC_GATEWAY_CONFIG")
     if not path:
@@ -38,15 +45,22 @@ def main():
     try:
         cfg = config.load_config(path)
         http, relay = start(cfg)
-    except (OSError, config.ConfigError) as exc:
+        mihomo = Mihomo(cfg)
+    except (OSError, ValueError, config.ConfigError) as exc:
         raise SystemExit("gateway: %s" % exc)
-    sys.stderr.write("ppc gateway on http://%s:%d, relay %s:%d\n" % (
-        *http.server_address[:2], *relay.getsockname()[:2]))
+    # systemctl stop sends SIGTERM: it must end the gateway the way Ctrl-C does,
+    # or the child mihomo is left running.
+    signal.signal(signal.SIGTERM, _interrupt)
     try:
+        mihomo.start()
+        mihomo.reconcile()
+        sys.stderr.write("ppc gateway on http://%s:%d, relay %s:%d\n" % (
+            *http.server_address[:2], *relay.getsockname()[:2]))
         http.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        mihomo.close()
         http.server_close()
         relay.close()
 
