@@ -236,6 +236,32 @@ $ tail -n 50 logs/laptop-*.log
 
 Both rotate at a few MB; the previous tail stays as `.1`.
 
+### Recovery on exit
+
+`watch_backends()` notices a backend exit within a second, records it and
+immediately schedules a replacement instead of waiting for the next poll
+tick. Recovery:
+
+- probes the instance's own five tokens (concurrently, bounded), swaps the
+  unusable ones for free accounts, and rewrites the token file before the
+  replacement starts — a renewal-401 exit does not respawn the same
+  rejected set;
+- swaps through the same buffered path as rotate and country switching: the
+  new backend is ready before clients are pointed at it and the old one
+  drains;
+- backs off per instance: 0 s for the first exit, then 15 s, 60 s, 180 s,
+  capped at 300 s. The ladder resets only after a replacement has stayed
+  alive for `RECOVERY_STABLE_SECONDS` (300 s);
+- events `recovery` per attempt (`attempt`, `ok`, `degraded`, `delay`) and
+  `spawn why=recover` for each replacement. `degraded=true` means the free
+  pool could not refill the set; the survivors keep serving.
+
+The periodic probe and `supervise()` stay unchanged as the safety nets: the
+probe still marks revoked tokens dead every `--poll-interval` seconds, and
+`supervise()` still restarts a backend whose exit recovery could not handle.
+Known limit: a token revoked between two probes is still only noticed at the
+next probe, so the instance may carry it until then.
+
 ## 🧩 Layout
 
 ```
