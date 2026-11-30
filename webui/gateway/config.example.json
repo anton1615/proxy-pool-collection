@@ -7,7 +7,7 @@
   "age_recipient": "REPLACE_ME",
   "shell_url": "http://example.com",
   "public_host": "your Funnel hostname",
-  "public_port": 443,
+  "public_port": 8443,
   "http_port": 17878,
   "relay_port": 17879,
   "state_dir": "REPLACE_ME",
