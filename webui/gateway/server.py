@@ -1,28 +1,41 @@
-"""Public HTTP port of the gateway: prefix gate, Basic auth, bounded connections.
+"""Public HTTP port of the gateway: prefix gate, Basic auth, forwarding to the shell.
 
 Every request meets the gate first. A target outside the grammar, or one whose
 first path segment is not the secret prefix, gets an empty 404 and no upstream
 contact. Under the prefix, a request without the Basic credential gets an
 empty 401. What passes goes to Handler._under_prefix, where routes are added
-by path.
+by path; what no route claims is carried to the shell unchanged, and the
+shell's answer is carried back with its links put under the prefix.
 
 The log never carries the prefix, a query, a credential, or a request line.
 """
 import base64
 import hmac
+import http.client
 import io
+import re
 import socket
 import sys
 import threading
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# The shell's own allowlists: the gateway forwards exactly what the shell forwards.
+from server import FORWARD_REQ_HEADERS, FORWARD_RESP_HEADERS
 
 LOOPBACK = "127.0.0.1"
 SAFE_HEADERS = (("Referrer-Policy", "no-referrer"),
                 ("X-Content-Type-Options", "nosniff"),
                 ("Cache-Control", "no-store"))
 CHALLENGE = 'Basic realm="ppc", charset="UTF-8"'
+# The shell's own wait for its upstreams.
+SHELL_TIMEOUT = 30
+# The shell page and pools.js are rewritten only with these content types.
+PAGE_TYPES = ("text/html", "application/javascript", "text/javascript")
+_SAFE_NAMES = frozenset(name for name, _ in SAFE_HEADERS)
+_TAB_PATH = re.compile(rb'("path"\s*:\s*")(/[^"]*")')
 
 
 def split_target(target):
@@ -66,6 +79,28 @@ def log_event(event, method, route, status, duration, path="", pool=None, uid=No
     elif route == "relay":
         line += " pool=%s uid=%s" % (pool, uid)
     sys.stderr.write(line + "\n")
+
+
+def forward_headers(hdrs, prefix_path):
+    """Keep the shell's response allowlist; put a same-origin Location under the prefix.
+
+    Cache-Control is the gateway's own and Content-Length is the length of
+    what the gateway answers, so neither comes from the shell. A Location
+    that is not a path (another origin, or protocol-relative) is dropped.
+    """
+    extra = {name: hdrs.get(name) for name in FORWARD_RESP_HEADERS
+             if name not in _SAFE_NAMES and name != "Content-Length" and hdrs.get(name) is not None}
+    loc = hdrs.get("Location")
+    if loc and loc.startswith("/") and not loc.startswith("//"):
+        extra["Location"] = prefix_path + loc
+    return extra
+
+
+def rewrite_body(body, rest, prefix):
+    """Put the shell page's script source, or every tab path of pools.js, under the prefix."""
+    if rest == "":
+        return body.replace(b'src="/pools.js"', b'src="/' + prefix + b'/pools.js"')
+    return _TAB_PATH.sub(lambda m: m.group(1) + b"/" + prefix + m.group(2), body)
 
 
 class _DeadlineIO(socket.SocketIO):
@@ -113,27 +148,65 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch(self):
         # The stdlib collapses a leading // in self.path before any handler
         # runs, so the target comes from the raw request line.
-        target = split_target(self.raw_requestline.split()[1].decode("iso-8859-1"))
+        raw = self.raw_requestline.split()[1].decode("iso-8859-1")
+        target = split_target(raw)
         if target is None or not hmac.compare_digest(target[0].encode("ascii"), self.server.prefix):
             return self._send(404)
         if not self._authorized():
             return self._send(401, (("WWW-Authenticate", CHALLENGE),))
         rest, query = target[1], target[2]
         self._route, self._path = "proxy", "/" + rest
+        if rest == "" and not raw.partition("?")[0].endswith("/"):
+            # The bare prefix names the shell's root; nothing is forwarded for it.
+            return self._send(301, (("Location", self.server.prefix_path + "/"),))
         self._under_prefix(self.command, rest, query)
 
     do_GET = do_HEAD = do_POST = do_PUT = _dispatch
 
     def _under_prefix(self, method, rest, query):
         """A request that passed the gate. Routes are added here, by path."""
+        lengths = self.headers.get_all("Content-Length") or []
+        if self.headers.get("Transfer-Encoding") or len(lengths) > 1:
+            # The gateway and the shell must agree on where the body ends.
+            return self._send(400)
         declared = self.headers.get("Content-Length")
         if declared is not None:
             if not (declared.isascii() and declared.isdigit()):
                 return self._send(400)
             if int(declared) > self.server.max_body_bytes:
                 return self._send(413)
-        # No route claimed the request: nothing upstream answers it.
-        self._send(502)
+        self._forward(method, rest, query)
+
+    def _forward(self, method, rest, query):
+        """Carry the request to the shell as it is and the shell's answer back."""
+        srv = self.server
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else b""
+        conn = http.client.HTTPConnection(srv.shell_netloc, timeout=SHELL_TIMEOUT)
+        try:
+            conn.putrequest(method, "/" + rest + (("?" + query) if query else ""),
+                            skip_host=True, skip_accept_encoding=True)
+            conn.putheader("Host", srv.shell_netloc)
+            for name, value in self.headers.items():
+                if name in FORWARD_REQ_HEADERS and name != "Content-Length":
+                    conn.putheader(name, value)
+            if length or body:
+                conn.putheader("Content-Length", str(len(body)))
+            conn.endheaders(body)
+            resp = conn.getresponse()
+            status, hdrs, data = resp.status, resp.headers, resp.read()
+        except (OSError, http.client.HTTPException):
+            return self._send(502)
+        finally:
+            conn.close()
+        if status == 200 and hdrs.get_content_type() in PAGE_TYPES and rest in ("", "pools.js"):
+            data = rewrite_body(data, rest, srv.prefix)
+        self.send_response(status)
+        for name, value in forward_headers(hdrs, srv.prefix_path).items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def _authorized(self):
         scheme, _, encoded = self.headers.get("Authorization", "").partition(" ")
@@ -184,6 +257,8 @@ class GatewayServer(ThreadingHTTPServer):
     def __init__(self, port, cfg):
         self.cfg = cfg
         self.prefix = cfg["prefix"].encode("ascii")
+        self.prefix_path = "/" + cfg["prefix"]
+        self.shell_netloc = urllib.parse.urlsplit(cfg["shell_url"]).netloc
         self.user = cfg["basic_user"].encode("utf-8")
         self.password = cfg["basic_pass"].encode("utf-8")
         self.max_connections = cfg["http_max_connections"]

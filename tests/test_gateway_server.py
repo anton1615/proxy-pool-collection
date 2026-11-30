@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "webui"))
+import server as shell  # noqa: E402
 from gateway import config, main, server  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -34,8 +35,34 @@ EVENT_LINE = re.compile(
     r"route=(?:sub|proxy|relay|rejected) status=\d+ dur=\d+\.\d{3}(?: path=\S+)?$")
 
 
+with open(os.path.join(REPO, "webui", "index.html"), "rb") as fh:
+    PAGE = fh.read()
+POOLS = {"foxy": {"label": "FoxyVPN", "path": "/p/foxy/"},
+         "urn": {"label": "URnetwork", "path": "/p/urn/"}}
+POOLS_JS = ("const POOLS = " + json.dumps(POOLS, ensure_ascii=False) + ";\n").encode()
+# Carries both rewrite targets: only the page and pools.js may be touched.
+POOL_PAGE = b'<html><script src="/pools.js"></script>{"path": "/p/x/"}\xff\xfe</html>'
+# What the shell may not send back: outside its allowlist, or the gateway's own Cache-Control.
+PASSED_HEADERS = (("ETag", '"abc"'), ("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT"),
+                  ("Expires", "Thu, 01 Dec 1994 16:00:00 GMT"))
+DROPPED_HEADERS = (("Set-Cookie", "sid=1"), ("Server", "stub"), ("X-Extra", "1"),
+                   ("Cache-Control", "max-age=99"))
+# Fixed answers by request target; anything else is echoed as {}.
+ROUTES = {
+    "/": (200, PAGE, "text/html; charset=utf-8", ()),
+    "/?unavailable": (500, PAGE, "text/html; charset=utf-8", ()),
+    "/pools.js": (200, POOLS_JS, "application/javascript; charset=utf-8", ()),
+    "/pools.js?as-text": (200, POOLS_JS, "text/plain", ()),
+    "/p/urn/": (200, POOL_PAGE, "text/html; charset=utf-8", ()),
+    "/p/urn/redirect": (302, b"", "text/plain", (("Location", "/p/urn/landed"),)),
+    "/p/urn/cross": (302, b"", "text/plain", (("Location", "http://other.example/x"),)),
+    "/p/urn/protocol-cross": (302, b"", "text/plain", (("Location", "//other.example/x"),)),
+    "/p/urn/headers": (200, b"{}", "application/json", PASSED_HEADERS + DROPPED_HEADERS),
+}
+
+
 class EchoHandler(BaseHTTPRequestHandler):
-    """Stands in for the shell; nothing may reach it in this unit."""
+    """Stands in for the shell: records what reaches it, answers the fixed routes, echoes the rest."""
     protocol_version = "HTTP/1.1"
     seen = []
 
@@ -44,10 +71,19 @@ class EchoHandler(BaseHTTPRequestHandler):
 
     def _echo(self):
         length = int(self.headers.get("Content-Length") or 0)
-        EchoHandler.seen.append((self.command, self.path, self.rfile.read(length)))
-        body = b"{}"
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        EchoHandler.seen.append((self.command, self.path, dict(self.headers), self.rfile.read(length)))
+        if self.path in ROUTES:
+            status, body, ctype, extra = ROUTES[self.path]
+        elif self.path == "/p/urn/hang":
+            # Never answers: the gateway's wait for the shell must end on its own.
+            time.sleep(1)
+            return
+        else:
+            status, body, ctype, extra = 200, b"{}", "application/json", ()
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        for name, value in extra:
+            self.send_header(name, value)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -88,17 +124,27 @@ def make_config(**overrides):
     return config.validate(cfg)
 
 
-def request(port, method, target, auth=None, headers=None):
+def request(port, method, target, auth=None, headers=None, body=None):
     hdrs = dict(headers or {})
     if auth is not None:
         hdrs["Authorization"] = "Basic " + base64.b64encode(auth).decode()
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        conn.request(method, target, headers=hdrs)
+        conn.request(method, target, body=body, headers=hdrs)
         resp = conn.getresponse()
         return resp.status, resp.headers, resp.read()
     finally:
         conn.close()
+
+
+def raw_request(port, raw):
+    """Send bytes as one request; return what the server sends before it closes."""
+    sock = connect(port)
+    try:
+        sock.sendall(raw)
+        return read_close(sock)
+    finally:
+        sock.close()
 
 
 def connect(port):
@@ -149,7 +195,8 @@ class GatewayTest(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(prefix="ppc-gateway-test-")
         cls.echo = start_echo()
-        cls.gw = Gateway(make_config(shell_url="http://127.0.0.1:%d" % cls.echo.server_address[1]))
+        cls.netloc = "127.0.0.1:%d" % cls.echo.server_address[1]
+        cls.gw = Gateway(make_config(shell_url="http://" + cls.netloc))
 
     @classmethod
     def tearDownClass(cls):
@@ -157,6 +204,9 @@ class GatewayTest(unittest.TestCase):
         cls.echo.shutdown()
         cls.echo.server_close()
         cls.tmp.cleanup()
+
+    def setUp(self):
+        EchoHandler.seen.clear()
 
     def start_gateway(self, **overrides):
         gw = Gateway(make_config(**overrides))
@@ -172,6 +222,14 @@ class GatewayTest(unittest.TestCase):
         self.assertNotIn("Server", headers)
         for name, value in SAFE_HEADERS.items():
             self.assertEqual(headers.get(name), value)
+
+    def under(self, path):
+        """A path of the shell, under the test prefix."""
+        return "/" + PREFIX + path
+
+    def get(self, path, **kwargs):
+        kwargs.setdefault("auth", CREDENTIAL)
+        return request(self.gw.port, "GET", self.under(path), **kwargs)
 
     def test_without_prefix_gets_empty_404_and_no_upstream_contact(self):
         for target in ["/", "/pools.js", "/p/urn/status", "/%s" % PREFIX[:-1], "/zz-%d" % time.time_ns()]:
@@ -229,9 +287,8 @@ class GatewayTest(unittest.TestCase):
         finally:
             server.Handler._under_prefix = original
         self.assertEqual(seen, [("GET", "p/urn/status", "uid=a")])
-        self.assertNotIn(status, (404, 401))
+        self.assertEqual((status, body), (200, b"{}"))
         self.assertNotIn("WWW-Authenticate", headers)
-        self.assertEqual(body, b"")
 
     def test_percent_encoded_query_passes_the_gate_unchanged(self):
         # The grammar guards the path; the query reaches the shell byte for byte.
@@ -266,12 +323,137 @@ class GatewayTest(unittest.TestCase):
             server.Handler._under_prefix = original
         self.assertEqual(seen, ["", "p/urn/"])
 
+    def test_forwarded_request_reaches_shell_without_prefix(self):
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            status, headers, body = self.get("/p/urn/ui-state?q=1")
+        self.assertEqual((status, body), (200, b"{}"))
+        method, path, hdrs, body = EchoHandler.seen[-1]
+        self.assertEqual((method, path), ("GET", "/p/urn/ui-state?q=1"))
+        self.assertEqual(hdrs["Host"], self.netloc)
+        self.assertRegex(log.getvalue(),
+                         r"\Appc gateway \S+Z event=request method=GET route=proxy status=200 "
+                         r"dur=\d+\.\d{3} path=/p/urn/ui-state\n\Z")
+
+    def test_bare_prefix_redirects_to_its_directory_form(self):
+        status, headers, body = request(self.gw.port, "GET", "/" + PREFIX, auth=CREDENTIAL)
+        self.assert_empty(status, headers, body, 301)
+        self.assertEqual(headers.get("Location"), self.under("/"))
+        self.assertNotIn("WWW-Authenticate", headers)
+        self.assertEqual(EchoHandler.seen, [])
+
+    def test_shell_never_sees_authorization_or_cookie(self):
+        for method in ["GET", "POST"]:
+            with self.subTest(method):
+                status, headers, body = request(self.gw.port, method, self.under("/p/urn/register"),
+                                                auth=CREDENTIAL, headers={"Cookie": "sid=1"},
+                                                body=b"{}" if method == "POST" else None)
+                self.assertEqual(status, 200)
+                for name in ["Authorization", "Cookie"]:
+                    self.assertNotIn(name, EchoHandler.seen[-1][2])
+
+    def test_forwarded_headers_are_the_shell_allowlists(self):
+        sent = {"Accept": "application/json", "Accept-Language": "zh-Hant", "Content-Type": "text/plain",
+                "Cache-Control": "no-cache", "If-None-Match": '"abc"',
+                "If-Modified-Since": "Wed, 21 Oct 2015 07:28:00 GMT", "Accept-Encoding": "gzip",
+                "User-Agent": "agent/1", "Referer": "http://example.com/", "Origin": "http://example.com",
+                "Authorization": self.basic(USER, PASSWORD), "Cookie": "sid=1"}
+        # Request side: what the shell allows, plus the Host its allowlist checks.
+        status, headers, body = self.get("/p/urn/ui-state", headers=sent)
+        self.assertEqual((status, body), (200, b"{}"))
+        self.assertEqual(set(EchoHandler.seen[-1][2]),
+                         (shell.FORWARD_REQ_HEADERS - {"Content-Length"}) | {"Host"})
+        # Response side: what the shell allows, plus the gateway's own safe headers.
+        status, headers, body = self.get("/p/urn/headers")
+        self.assertEqual((status, body), (200, b"{}"))
+        self.assertEqual(headers.get("Content-Type"), "application/json")
+        self.assertEqual(headers.get("Content-Length"), "2")
+        for name, value in PASSED_HEADERS:
+            self.assertEqual(headers.get(name), value)
+        self.assertEqual(headers.get_all("Cache-Control"), ["no-store"])
+        self.assertEqual(set(headers.keys()) - {"Date"}, shell.FORWARD_RESP_HEADERS | set(SAFE_HEADERS))
+
+    def test_same_origin_location_returns_under_prefix_and_cross_origin_is_dropped(self):
+        status, headers, body = self.get("/p/urn/redirect")
+        self.assertEqual(status, 302)
+        self.assertEqual(headers.get("Location"), self.under("/p/urn/landed"))
+        for path in ["/p/urn/cross", "/p/urn/protocol-cross"]:
+            with self.subTest(path):
+                status, headers, body = self.get(path)
+                self.assertEqual(status, 302)
+                self.assertIsNone(headers.get("Location"))
+
+    def test_page_and_pools_js_are_rewritten_and_other_bodies_pass_through(self):
+        status, headers, body = self.get("/")
+        self.assertEqual((status, headers.get("Content-Type")), (200, "text/html; charset=utf-8"))
+        self.assertEqual(body, PAGE.replace(b'src="/pools.js"', b'src="/%s/pools.js"' % PREFIX.encode()))
+        self.assertEqual(headers.get("Content-Length"), str(len(body)))
+        status, headers, body = self.get("/pools.js")
+        self.assertEqual((status, headers.get("Content-Type")),
+                         (200, "application/javascript; charset=utf-8"))
+        self.assertEqual(body, POOLS_JS.replace(b'"/p/', b'"/%s/p/' % PREFIX.encode()))
+        self.assertEqual(headers.get("Content-Length"), str(len(body)))
+        # POOL_PAGE carries both rewrite targets and still comes back byte for byte.
+        status, headers, body = self.get("/p/urn/")
+        self.assertEqual((status, body), (200, POOL_PAGE))
+
+    def test_rewrite_needs_a_200_with_a_page_type(self):
+        status, headers, body = self.get("/?unavailable")
+        self.assertEqual((status, body), (500, PAGE))
+        status, headers, body = self.get("/pools.js?as-text")
+        self.assertEqual((status, headers.get("Content-Type"), body), (200, "text/plain", POOLS_JS))
+
+    def test_post_body_reaches_shell_unchanged(self):
+        sent = bytes(range(256)) * 4
+        status, headers, body = request(self.gw.port, "POST", self.under("/p/urn/register?uid=a"),
+                                        auth=CREDENTIAL, body=sent,
+                                        headers={"Content-Type": "application/octet-stream"})
+        self.assertEqual((status, body), (200, b"{}"))
+        method, path, hdrs, received = EchoHandler.seen[-1]
+        self.assertEqual((method, path, received), ("POST", "/p/urn/register?uid=a", sent))
+        self.assertEqual(hdrs["Content-Length"], str(len(sent)))
+        self.assertEqual(hdrs["Content-Type"], "application/octet-stream")
+
+    def test_chunked_or_ambiguous_length_gets_400_without_forwarding(self):
+        head = "POST %s HTTP/1.1\r\nHost: x\r\nAuthorization: %s\r\n" % (
+            self.under("/p/urn/register"), self.basic(USER, PASSWORD))
+        for label, rest in [("chunked", "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"),
+                            ("two lengths", "Content-Length: 3\r\nContent-Length: 4\r\n\r\nabc")]:
+            with self.subTest(label):
+                data = raw_request(self.gw.port, (head + rest).encode())
+                self.assertTrue(data.startswith(b"HTTP/1.1 400 "), data[:64])
+                self.assertTrue(data.endswith(b"\r\n\r\n"))
+        self.assertEqual(EchoHandler.seen, [])
+
+    def test_oversized_body_refused_before_forwarding(self):
+        status, headers, body = request(self.gw.port, "POST", self.under("/p/urn/register"),
+                                        auth=CREDENTIAL, headers={"Content-Length": "1025"})
+        self.assert_empty(status, headers, body, 413)
+        self.assertEqual(EchoHandler.seen, [])
+
+    def test_shell_down_yields_502_with_one_log_line(self):
+        gw = self.start_gateway()
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            self.assert_empty(*request(gw.port, "GET", self.under("/p/urn/status"), auth=CREDENTIAL), 502)
+        self.assertRegex(log.getvalue(),
+                         r"\Appc gateway \S+Z event=request method=GET route=proxy status=502 "
+                         r"dur=\d+\.\d{3} path=/p/urn/status\n\Z")
+        # A shell that never answers is down the same way once its timeout passes.
+        with mock.patch.object(server, "SHELL_TIMEOUT", 0.3):
+            started = time.monotonic()
+            status, headers, body = self.get("/p/urn/hang")
+        self.assert_empty(status, headers, body, 502)
+        self.assertLess(time.monotonic() - started, 1)
+
     def test_connection_cap_closes_extra_connection_without_thread(self):
         gw = self.start_gateway(http_max_connections=2, header_timeout=30)
         held = [connect(gw.port) for _ in range(2)]
         for s in held:
             self.addCleanup(s.close)
         wait_until(lambda: gw.http.live == 2)
+        # A connection counts as live at accept, before its thread runs: wait for both threads.
+        wait_until(lambda: None not in {t.ident for t in threading.enumerate()})
         threads_before = {t.ident for t in threading.enumerate()}
         extra = connect(gw.port)
         self.addCleanup(extra.close)
@@ -317,7 +499,7 @@ class GatewayTest(unittest.TestCase):
         self.assert_empty(status, headers, body, 413)
         self.assertEqual(headers.get("Connection"), "close")
         status, headers, body = request(gw.port, "POST", target, auth=CREDENTIAL,
-                                        headers={"Content-Length": "8"})
+                                        headers={"Content-Length": "8"}, body=b"12345678")
         self.assert_empty(status, headers, body, 502)
         self.assertEqual(headers.get("Connection"), "close")
         status, headers, body = request(gw.port, "POST", target, auth=CREDENTIAL,
@@ -328,19 +510,21 @@ class GatewayTest(unittest.TestCase):
         self.assert_empty(status, headers, body, 401)
 
     def test_log_holds_no_secret_or_request_line(self):
+        # The shell is down: what passes the gate ends in the gateway's own 502.
+        gw = self.start_gateway()
         log = io.StringIO()
         with contextlib.redirect_stderr(log):
-            self.assert_empty(*request(self.gw.port, "GET", "/nope"), 404)
-            self.assert_empty(*request(self.gw.port, "GET", "/" + PREFIX), 401)
-            self.assert_empty(*request(self.gw.port, "GET", "/" + PREFIX + "/p/urn/status",
+            self.assert_empty(*request(gw.port, "GET", "/nope"), 404)
+            self.assert_empty(*request(gw.port, "GET", "/" + PREFIX), 401)
+            self.assert_empty(*request(gw.port, "GET", "/" + PREFIX + "/p/urn/status",
                                        headers={"Authorization": self.basic(USER, "nope")}), 401)
-            self.assert_empty(*request(self.gw.port, "HEAD", "/" + PREFIX + "/p/urn/status?uid=a",
+            self.assert_empty(*request(gw.port, "HEAD", "/" + PREFIX + "/p/urn/status?uid=a",
                                        auth=CREDENTIAL), 502)
-            self.assert_empty(*request(self.gw.port, "PUT", "/" + PREFIX + "/p/urn/x?y=2",
+            self.assert_empty(*request(gw.port, "PUT", "/" + PREFIX + "/p/urn/x?y=2",
                                        auth=CREDENTIAL), 502)
-            self.assert_empty(*request(self.gw.port, "POST", "/" + PREFIX + "/p/urn/register",
+            self.assert_empty(*request(gw.port, "POST", "/" + PREFIX + "/p/urn/register",
                                        auth=CREDENTIAL, headers={"Content-Length": "1025"}), 413)
-            self.assert_empty(*request(self.gw.port, "FROB", "/"), 501)
+            self.assert_empty(*request(gw.port, "FROB", "/"), 501)
         lines = log.getvalue().splitlines()
         for line in lines:
             self.assertRegex(line, EVENT_LINE)
@@ -400,14 +584,19 @@ class GatewayTest(unittest.TestCase):
                     imported.update(alias.name.split(".")[0] for alias in node.names)
                 elif isinstance(node, ast.ImportFrom) and node.level == 0:
                     imported.add(node.module.split(".")[0])
-            self.assertFalse(imported - sys.stdlib_module_names, "%s: %s" % (name, imported))
+            # server is the shell, first-party: the gateway forwards its header allowlists.
+            self.assertFalse(imported - sys.stdlib_module_names - {"server"}, "%s: %s" % (name, imported))
 
     def test_no_response_names_the_server(self):
-        for method, target, headers in [("GET", "/", None), ("GET", "/" + PREFIX, None),
-                                        ("GET", "/" + PREFIX + "/x", {"Authorization": self.basic(USER, PASSWORD)})]:
+        for method, target, headers in [("GET", "/", None), ("GET", "/" + PREFIX, None)]:
             status, hdrs, body = request(self.gw.port, method, target, headers=headers)
             self.assertNotIn("Server", hdrs)
             self.assertEqual(body, b"")
+        # The shell's own Server header does not come back through the gateway.
+        status, hdrs, body = request(self.gw.port, "GET", "/" + PREFIX + "/x",
+                                     headers={"Authorization": self.basic(USER, PASSWORD)})
+        self.assertNotIn("Server", hdrs)
+        self.assertEqual(body, b"{}")
         sock = connect(self.gw.port)
         self.addCleanup(sock.close)
         sock.sendall(b"FROB / HTTP/1.1\r\nHost: x\r\n\r\n")
