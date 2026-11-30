@@ -82,6 +82,7 @@ KILL_RESP_GRACE = float(os.environ.get("KILL_RESP_GRACE", 15))   # rotate 後,�
 KILL_REQ_GRACE = float(os.environ.get("KILL_REQ_GRACE", 30))     # 請求已送、等首位元組的連線保留至少此秒數
 PROBE_CONCURRENCY = 6
 BACKEND_READY_TIMEOUT = 30.0
+KILL_BACKENDS_GRACE = 5.0   # wait for old backends to release their ports
 RESERVED_PATHS = {"register", "delete", "sub", "list-servers", "status",
                   "country", "ui-state", "favicon.ico"}
 
@@ -322,6 +323,7 @@ function render() {
   chip("帳號空閒", S.accounts.free);
   chip("已分配", S.accounts.assigned);
   chip("失效", S.accounts.dead);
+  chip("隔離", S.accounts.quarantined);
   const list = $("#list");
   list.textContent = "";
   if (!S.instances.length) {
@@ -425,6 +427,97 @@ def safe_name(uid: str) -> str:
     return f"{stem}-{hashlib.sha1(uid.encode()).hexdigest()[:8]}"
 
 
+# ── observability ──────────────────────────────────────────────────────────
+# ipp.log lines carry no date and foxyvpn's own output used to go to
+# /dev/null, so a dead port could not be traced back to its cause.  Every
+# lifecycle fact now lands in one append-only JSONL with a full UTC
+# timestamp: each spawn (with the caller's reason), each process exit (the
+# second it happens, with its code), what each front saw (dial refused,
+# SOCKS reply timeout, request sent but nothing came back) and each probe
+# cycle.  Recording only: how and when instances are restarted is unchanged.
+
+SOCKS_REPLY_TIMEOUT = 25.0
+CLIENT_REQUEST_TIMEOUT = 60.0
+BACKEND_DIAL_TIMEOUT = 20.0
+EVENTS_MAX_BYTES = 5 * 1024 * 1024
+BACKEND_LOG_MAX_BYTES = 2 * 1024 * 1024
+BACKEND_LOG_KEEP_BYTES = 256 * 1024
+EXIT_POLL_SECONDS = 1.0
+FRONT_SUMMARY_SECONDS = 60.0
+
+
+def _iso(ts: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def _rotate_if_big(path: str, max_bytes: int, keep_bytes: int) -> None:
+    """Keep the tail of an oversized log in path + ".1", then truncate.
+
+    The writer holds the file open in append mode, so renaming would only
+    move its handle along; truncating makes its next line start over."""
+    try:
+        if os.path.getsize(path) <= max_bytes:
+            return
+        with open(path, "rb") as fh:
+            fh.seek(-keep_bytes, os.SEEK_END)
+            tail = fh.read()
+    except OSError:
+        return
+    try:
+        with open(path + ".1", "wb") as fh:
+            fh.write(tail)
+        os.truncate(path, 0)
+    except OSError:
+        pass
+
+
+class EventLog:
+    """Append-only JSONL, one os.write per event so API threads and the
+    event loop never interleave lines.  A broken sink disables itself
+    instead of taking the data path down with it."""
+
+    def __init__(self, path: str | None):
+        self.path = path
+        self._fd: int | None = None
+        self._open()
+
+    def _open(self) -> None:
+        self._fd = None
+        if not self.path:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            self._fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        except OSError as exc:
+            log(f"event log disabled: {exc!r}")
+
+    def emit(self, ev: str, **fields: Any) -> None:
+        if self._fd is None:
+            return
+        rec = {"ts": _iso(time.time()), "ev": ev, **fields}
+        try:
+            os.write(self._fd, (json.dumps(rec, ensure_ascii=False) + "\n").encode())
+        except OSError as exc:
+            log(f"event log disabled: {exc!r}")
+            os.close(self._fd)
+            self._fd = None
+
+    def rotate_if_big(self) -> None:
+        if self._fd is None:
+            return
+        try:
+            if os.path.getsize(self.path) <= EVENTS_MAX_BYTES:
+                return
+            os.replace(self.path, self.path + ".1")
+        except OSError:
+            return
+        os.close(self._fd)
+        self._open()
+
+
+EVENTS = EventLog(None)
+
+
 # ── state ───────────────────────────────────────────────────────────────────
 
 @dataclass
@@ -435,7 +528,7 @@ class Account:
     quota_max: int = 0
     quota_left: int = 0
     quota_reset: str = ""
-    state: str = "free"          # free | assigned | dead
+    state: str = "free"          # free | assigned | dead | quarantined
     assigned_to: str = ""
 
 
@@ -520,12 +613,29 @@ class Store:
                         (state, assigned_to, token))
         self.db.commit()
 
+    def quarantine_dead(self) -> int:
+        """Move every dead account into quarantine.
+
+        A dead token has no way out otherwise: probe_quota skips quarantined
+        accounts but keeps re-probing dead ones, so they are marked dead again
+        every cycle and never leave the state. Quarantined tokens are never
+        allocated and never probed, so this is the sink that keeps the pool
+        from filling up with dead rows.
+        """
+        cur = self.db.execute(
+            "UPDATE accounts SET state='quarantined', assigned_to='' "
+            "WHERE state='dead'")
+        self.db.commit()
+        return cur.rowcount
+
     def set_account_quota(self, token: str, quota_max: int, quota_left: int,
                           quota_reset: str) -> None:
         self.db.execute(
             "UPDATE accounts SET quota_max=?, quota_left=?, quota_reset=?,"
             # a successful probe with quota left proves the account is alive, even if it was marked dead earlier
-            " state=CASE WHEN ?<=0 THEN 'dead' WHEN state='dead' THEN 'free' ELSE state END WHERE token=?",
+            " state=CASE WHEN ?<=0 THEN 'dead'"
+            "            WHEN state='quarantined' THEN 'quarantined'"
+            "            WHEN state='dead' THEN 'free' ELSE state END WHERE token=?",
             (quota_max, quota_left, quota_reset, quota_left, token))
         self.db.commit()
 
@@ -562,45 +672,59 @@ class Store:
 
 # ── TCP relay ───────────────────────────────────────────────────────────────
 
-async def _socks5_dial(br, bw, host: str, port: int) -> bool:
+async def _socks5_dial(br, bw, host: str, port: int) -> str | None:
+    """Drive the inner SOCKS5 handshake.  None once connected, else why it
+    failed: a backend that never answers (reply timeout) is a different
+    failure from one that answers "no", and from a dead one."""
     try:
         bw.write(b"\x05\x01\x00")
         await bw.drain()
-        r = await asyncio.wait_for(br.readexactly(2), timeout=25)
-        if r[0] != 5:
-            return False
-        hb = host.encode()
-        if len(hb) > 255:
-            return False
+        r = await asyncio.wait_for(br.readexactly(2), timeout=SOCKS_REPLY_TIMEOUT)
+    except asyncio.TimeoutError:
+        return "greet_timeout"
+    except Exception:
+        return "backend_lost"
+    if r[0] != 5:
+        return "greet_bad"
+    hb = host.encode()
+    if len(hb) > 255:
+        return "host_too_long"
+    try:
         bw.write(b"\x05\x01\x00\x03" + bytes([len(hb)]) + hb + struct.pack("!H", port))
         await bw.drain()
-        r2 = await asyncio.wait_for(br.readexactly(10), timeout=25)
-        return r2[1] == 0
+        r2 = await asyncio.wait_for(br.readexactly(10), timeout=SOCKS_REPLY_TIMEOUT)
+    except asyncio.TimeoutError:
+        return "connect_timeout"
     except Exception:
-        return False
+        return "backend_lost"
+    return None if r2[1] == 0 else f"refused:{r2[1]}"
 
 
-async def _http_bridge(reader, writer, br, bw, entry=None) -> bool:
-    def drop():
+async def _http_bridge(reader, writer, br, bw, entry=None) -> str | None:
+    """Bridge the client's proxy handshake onto the backend's SOCKS5.
+    None once tunnelled, else why it failed."""
+    def drop(reason):
         for w in (writer, bw):
             with contextlib.suppress(Exception):
                 w.close()
-        return False
+        return reason
     def touch(upstream):
         if entry is not None:
             entry["last_up" if upstream else "last_down"] = time.monotonic()
     try:
-        first = await asyncio.wait_for(reader.readexactly(1), timeout=60)
+        first = await asyncio.wait_for(reader.readexactly(1), timeout=CLIENT_REQUEST_TIMEOUT)
         touch(False)
+    except asyncio.TimeoutError:
+        return drop("client_silent")
     except Exception:
-        return drop()
+        return drop("client_gone")
     if first == b"\x05":
         try:
-            nm = (await asyncio.wait_for(reader.readexactly(1), timeout=60))[0]
-            await asyncio.wait_for(reader.readexactly(nm), timeout=60)
+            nm = (await asyncio.wait_for(reader.readexactly(1), timeout=CLIENT_REQUEST_TIMEOUT))[0]
+            await asyncio.wait_for(reader.readexactly(nm), timeout=CLIENT_REQUEST_TIMEOUT)
             touch(False)
             writer.write(b"\x05\x00"); await writer.drain()
-            req = await asyncio.wait_for(reader.readexactly(4), timeout=60)
+            req = await asyncio.wait_for(reader.readexactly(4), timeout=CLIENT_REQUEST_TIMEOUT)
             touch(False)
             if req[1] != 1:
                 raise ValueError("connect only")
@@ -613,15 +737,16 @@ async def _http_bridge(reader, writer, br, bw, entry=None) -> bool:
             else:
                 host = socket.inet_ntop(socket.AF_INET6, await reader.readexactly(16))
             port = struct.unpack("!H", await reader.readexactly(2))[0]
-            if not await _socks5_dial(br, bw, host, port):
+            reason = await _socks5_dial(br, bw, host, port)
+            if reason:
                 writer.write(b"\x05\x05\x00\x01" + b"\x00" * 6)
                 with contextlib.suppress(Exception):
                     await writer.drain()
-                raise ValueError("inner refused")
+                return drop(reason)
             writer.write(b"\x05\x00\x00\x01" + socket.inet_aton("0.0.0.0") + struct.pack("!H", 0))
             await writer.drain()
         except Exception:
-            return drop()
+            return drop("socks5_handshake_failed")
     elif first in (b"C", b"c"):
         try:
             buf = first
@@ -631,7 +756,7 @@ async def _http_bridge(reader, writer, br, bw, entry=None) -> bool:
                     raise ValueError("headers too large")
                 if time.monotonic() > deadline:
                     raise ValueError("handshake timeout")
-                more = await asyncio.wait_for(reader.read(4096), timeout=60)
+                more = await asyncio.wait_for(reader.read(4096), timeout=CLIENT_REQUEST_TIMEOUT)
                 if not more:
                     raise ValueError("truncated")
                 buf += more
@@ -642,24 +767,30 @@ async def _http_bridge(reader, writer, br, bw, entry=None) -> bool:
                 raise ValueError("not CONNECT")
             host, _, port_s = parts[1].rpartition(":")
             host = host.strip("[]")     # CONNECT [::1]:443
-            if not await _socks5_dial(br, bw, host, int(port_s)):
-                raise ValueError("inner refused")
+            reason = await _socks5_dial(br, bw, host, int(port_s))
+            if reason:
+                raise ValueError(reason)
             writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await writer.drain()
             left = buf.split(b"\r\n\r\n", 1)[1]
             if left:
                 bw.write(left); await bw.drain()
+        except ValueError as exc:
+            reason = str(exc)
         except Exception:
-            with contextlib.suppress(Exception):
-                writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                await writer.drain()
-            return drop()
+            reason = "connect_handshake_failed"
+        else:
+            return None
+        with contextlib.suppress(Exception):
+            writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+        return drop(reason)
     else:
         with contextlib.suppress(Exception):
             writer.write(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
-        return drop()
-    return True
+        return drop("not_proxy")
+    return None
 
 
 class Front:
@@ -670,13 +801,39 @@ class Front:
     already carries.
     """
 
-    def __init__(self, host: str, port: int):
+    def __init__(self, host: str, port: int, uid: str = ""):
         self.host = host
         self.port = port
+        self.uid = uid
         self.backend: tuple[str, int] | None = None
         self._server: asyncio.AbstractServer | None = None
         self._relays: dict[int, dict] = {}
         self._next_id = 0
+        self._win: dict[str, int] = {"accepted": 0, "bridged": 0}
+        self._last_emit = time.monotonic() - FRONT_SUMMARY_SECONDS
+
+    def _count(self, key: str) -> None:
+        """Count one connection outcome.  Failures are published at most once
+        a minute per front, so an outage leaves one summary line instead of
+        one per client retry; the first after a quiet minute goes out at once."""
+        self._win[key] = self._win.get(key, 0) + 1
+        if key not in ("accepted", "bridged") and time.monotonic() - self._last_emit >= FRONT_SUMMARY_SECONDS:
+            self._emit()
+
+    def _emit(self) -> None:
+        win, self._win = self._win, {"accepted": 0, "bridged": 0}
+        self._last_emit = time.monotonic()
+        fail = {k: v for k, v in win.items() if k not in ("accepted", "bridged")}
+        if fail:
+            EVENTS.emit("front", uid=self.uid, port=self.port,
+                        backend="%s:%s" % self.backend if self.backend else None,
+                        accepted=win["accepted"], bridged=win["bridged"], fail=fail)
+
+    def flush_stats(self) -> None:
+        """Publish failures still inside the minute (the wrapper ticks this)."""
+        if (self._win.keys() - {"accepted", "bridged"}
+                and time.monotonic() - self._last_emit >= FRONT_SUMMARY_SECONDS):
+            self._emit()
 
     async def start(self) -> None:
         self._server = await asyncio.start_server(self._handle, self.host, self.port)
@@ -726,8 +883,10 @@ class Front:
         return killed
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._count("accepted")
         backend = self.backend
         if backend is None:
+            self._count("no_backend")
             writer.close()
             return
         self._next_id += 1
@@ -735,10 +894,11 @@ class Front:
         # 先登記再 dial:dial 期間的連線也必須被 retire 的 relay_count 看見,
         # 否則剛好被換掉的 backend 會在 dial 完成前就被停掉。
         entry = {"backend": backend, "last_up": time.monotonic(),
-                 "last_down": time.monotonic(), "writers": (writer, None)}
+                 "last_down": time.monotonic(), "writers": (writer, None),
+                 "up": 0, "down": 0}
         self._relays[relay_id] = entry
         br = bw = None
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + BACKEND_DIAL_TIMEOUT
         while time.monotonic() < deadline:
             try:
                 br, bw = await asyncio.wait_for(
@@ -748,12 +908,16 @@ class Front:
                 await asyncio.sleep(0.3)
         if br is None or bw is None:
             self._relays.pop(relay_id, None)
+            self._count("backend_dial_failed")
             writer.close()
             return
         entry["writers"] = (writer, bw)
-        if not await _http_bridge(reader, writer, br, bw, entry):
+        reason = await _http_bridge(reader, writer, br, bw, entry)
+        if reason is not None:
             self._relays.pop(relay_id, None)
+            self._count(reason)
             return
+        self._count("bridged")
         try:
             await asyncio.gather(self._pipe(reader, bw, entry, False),
                                  self._pipe(br, writer, entry, True),
@@ -763,6 +927,8 @@ class Front:
             for w in (writer, bw):
                 with contextlib.suppress(Exception):
                     w.close()
+            if entry["up"] == 0 and entry["down"] > 0:
+                self._count("no_upstream_data")
 
     @staticmethod
     async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
@@ -775,6 +941,7 @@ class Front:
                 # 先打戳再 drain:對方讀得慢時 drain 會阻塞,那時連線是活的
                 # 不該被當成閒置。
                 entry["last_up" if upstream else "last_down"] = time.monotonic()
+                entry["up" if upstream else "down"] += len(data)
                 writer.write(data)
                 await writer.drain()
         except (ConnectionError, asyncio.IncompleteReadError, OSError):
@@ -794,6 +961,8 @@ class Backend:
         self.port = port
         self.tokens = tokens
         self.started_at = time.time()
+        self.exited_at: float | None = None   # set the second the wrapper notices
+        self.why = ""                         # what asked for this spawn
 
     def alive(self) -> bool:
         return self.proc.poll() is None
@@ -819,10 +988,12 @@ class Wrapper:
         self.store = Store(args.db)
         self.instances: dict[str, Instance] = {}
         self.loop: asyncio.AbstractEventLoop | None = None
-        self._access_tokens: dict[str, tuple[str, float]] = {}
+        self._probe_stats: dict[str, int] = {}
         self._quota_lock = asyncio.Lock()
         self._rotate_lock = asyncio.Lock()
         self._servers: tuple[float, dict] | None = None
+        self._heal_last: dict[str, float] = {}
+        self._restoring: set[str] = set()   # uids a front is being bound for
 
     # -- account supply ---------------------------------------------------
 
@@ -875,40 +1046,61 @@ class Wrapper:
 
     # -- Guardian quota ----------------------------------------------------
 
-    def _access_token(self, session_token: str) -> str:
-        from foxyvpn import fxa
-
-        cached = self._access_tokens.get(session_token)
-        now = time.time()
-        if cached and cached[1] > now + 60:
-            return cached[0]
-        resp = fxa.oauth_token(session_token)
-        token = resp.access_token
-        self._access_tokens[session_token] = (token, now + max(60, resp.expires_in))
-        return token
-
     async def probe_account(self, account: Account) -> None:
-        from foxyvpn import guardian
+        from foxyvpn import fxa, guardian
+        from foxyvpn.exceptions import FxaApiError
 
-        access = ""
+        def bump(key: str) -> None:
+            self._probe_stats[key] = self._probe_stats.get(key, 0) + 1
+
+        # Always a FRESH oauth exchange: a cached access token can outlive a
+        # server-side session revocation by up to 24h, and the Guardian-stage
+        # error then masks the revocation from the two-strike check below.
+        oauth_errnos: list[int] = []
         for attempt in (1, 2):
             try:
-                if not access:
-                    access = await asyncio.to_thread(self._access_token, account.token)
+                resp = await asyncio.to_thread(fxa.oauth_token, account.token)
+            except FxaApiError as exc:
+                # errno 110 = session token revoked.  FxA also emits spurious
+                # 110s under probe bursts, so demand two consecutive fresh
+                # oauth-exchange 110s before writing off.
+                oauth_errnos.append(exc.errno or 0)
+                bump(f"oauth_errno_{exc.errno}")
+                if attempt == 1:
+                    await asyncio.sleep(1.5 if exc.errno == 110 else 1.0)
+                    continue
+                if oauth_errnos == [110, 110]:
+                    self.store.set_account_state(account.token, "dead")
+                    bump("marked_dead")
+                    log(f"  {account.email or account.token[:12]}: FxA session revoked (errno 110 twice), marked dead")
+                else:
+                    bump("oauth_transient")
+                    log(f"  {account.email or account.token[:12]}: quota probe failed: {exc}")
+                return
+            except Exception as exc:  # noqa: BLE001
+                bump("oauth_error")
+                if attempt == 1:
+                    await asyncio.sleep(1.0)
+                    continue
+                log(f"  {account.email or account.token[:12]}: quota probe failed: {exc}")
+                return
+            try:
                 info = await asyncio.to_thread(guardian.fetch_proxy_pass,
-                                               self.args.guardian, access)
+                                               self.args.guardian, resp.access_token)
             except guardian.TokenInvalidError:
                 # The entitlement may have lapsed. Re-activate it and retry
                 # once before writing the account off.
-                if attempt == 1 and access:
+                if attempt == 1:
                     with contextlib.suppress(Exception):
                         await asyncio.to_thread(guardian.activate_guardian,
-                                                self.args.guardian, access)
+                                                self.args.guardian, resp.access_token)
                     continue
                 self.store.set_account_state(account.token, "dead")
+                bump("marked_dead")
                 log(f"  {account.email or account.token[:12]}: rejected by Guardian")
                 return
             except Exception as exc:  # noqa: BLE001
+                bump("guardian_error")
                 if attempt == 1:
                     await asyncio.sleep(1.0)
                     continue
@@ -918,19 +1110,41 @@ class Wrapper:
                 account.token,
                 int(info.quota_max or 0), int(info.quota_left or 0),
                 info.quota_reset or "")
+            bump("ok")
             return
 
     async def probe_quota(self) -> None:
-        accounts = self.store.accounts()
+        all_accounts = self.store.accounts()
+        # A quarantined token is one the operator has written off for good:
+        # do not spend two oauth exchanges per cycle re-confirming that.
+        accounts = [a for a in all_accounts if a.state != "quarantined"]
         if not accounts:
             return
+        self._probe_stats = {
+            "quarantined_skipped": len(all_accounts) - len(accounts)}
         semaphore = asyncio.Semaphore(PROBE_CONCURRENCY)
 
         async def one(account: Account) -> None:
             async with semaphore:
                 await self.probe_account(account)
 
-        await asyncio.gather(*(one(a) for a in accounts))
+        results = await asyncio.gather(*(one(a) for a in accounts),
+                                       return_exceptions=True)
+        errs = [r for r in results if isinstance(r, BaseException)]
+        for r in errs[:3]:
+            log(f"probe task crashed: {r!r}")
+        quarantined = self._probe_stats.get("quarantined_skipped", 0)
+        log(f"probe cycle: {len(accounts)} accounts ("
+            f"{quarantined} quarantined),"
+            f" stats={self._probe_stats}"
+            + (f", crashed={len(errs)}" if errs else ""))
+        EVENTS.emit("probe_cycle", n=len(accounts), stats=dict(self._probe_stats))
+
+        # Dead tokens have no other exit: sweep them into quarantine so the
+        # next cycle does not re-probe them and pool.txt stays free of them.
+        swept = self.store.quarantine_dead()
+        if swept:
+            log(f"  quarantined {swept} dead token(s)")
 
     # -- allocation --------------------------------------------------------
 
@@ -949,13 +1163,44 @@ class Wrapper:
             self.store.set_account_state(account.token, "assigned", uid)
         return [a.token for a in chosen]
 
+    async def heal_dead_assignments(self) -> None:
+        """Replace dead tokens inside instances that still hold live ones.
+        Fully-dead sets are left to check_rotations' rotate_tokens (full swap).
+        Cooldown per uid keeps a failing backend from churn-looping.
+        """
+        accounts = {a.token: a for a in self.store.accounts()}
+        for inst in list(self.instances.values()):
+            # unusable = quarantined, dead, unknown, or no longer assigned to
+            # this instance (a failed swap or a successful quota probe can flip
+            # it to free)
+            dead = [t for t in inst.tokens
+                    if t not in accounts
+                    or accounts[t].state in ("dead", "quarantined")
+                    or accounts[t].assigned_to != inst.uid]
+            alive = [t for t in inst.tokens if t not in dead]
+            if not dead or not alive:
+                continue
+            if time.time() - self._heal_last.get(inst.uid, 0) < 300:
+                continue
+            self._heal_last[inst.uid] = time.time()
+            # dead ones are already state=dead in the store; nothing to release
+            fresh = self.allocate_tokens(inst.uid, len(dead))
+            tokens = alive + fresh
+            log(f"  {inst.uid}: {len(dead)} dead token(s), healing with {len(fresh)} fresh")
+            internal = self.store.next_port("internal_port", INTERNAL_PORT_BASE)
+            if not await self.swap_backend(inst, tokens, internal, why="heal"):
+                for t in fresh:
+                    self.store.set_account_state(t, "free")
+
     def release_tokens(self, tokens: list[str]) -> None:
         for token in tokens:
             account = next((a for a in self.store.accounts() if a.token == token), None)
             if account is None:
                 continue
+            # A token with no quota left was rejected by Guardian: its entitlement
+            # is gone, so quarantine it rather than handing it to the next client.
             if account.quota_left <= 0:
-                self.store.set_account_state(token, "dead")
+                self.store.set_account_state(token, "quarantined")
             else:
                 self.store.set_account_state(token, "free")
 
@@ -965,16 +1210,31 @@ class Wrapper:
 
     def write_pool_file(self, uid: str, tokens: list[str]) -> str:
         path = self.pool_file(uid)
+        # foxyvpn dies outright if the FIRST token fails the FxA oauth exchange
+        # (rotation only covers Guardian rejections, not FxA errno 110), so put
+        # probe-verified tokens (quota known) ahead of never-probed ones.
+        accounts = {a.token: a for a in self.store.accounts()}
+        ordered = sorted(tokens, key=lambda t: 0 if t in accounts
+                         and accounts[t].quota_max > 0 else 1)
         with open(path, "w", encoding="utf-8") as fh:
-            for token in tokens:
+            for token in ordered:
                 fh.write(token + "\n")
         os.chmod(path, 0o600)
         return path
 
     # -- backends ----------------------------------------------------------
 
+    def backend_log(self, uid: str) -> str:
+        logs = os.path.join(self.args.pool_dir, "logs")
+        os.makedirs(logs, exist_ok=True)
+        return os.path.join(logs, safe_name(uid) + ".log")
+
+    def rotate_backend_logs(self) -> None:
+        for uid in self.instances:
+            _rotate_if_big(self.backend_log(uid), BACKEND_LOG_MAX_BYTES, BACKEND_LOG_KEEP_BYTES)
+
     def spawn_backend(self, inst: Instance, tokens: list[str],
-                      internal_port: int) -> Backend:
+                      internal_port: int, why: str = "") -> Backend:
         pool_path = self.write_pool_file(inst.uid, tokens)
         cmd = [self.args.foxyvpn,
                "--session-token", pool_path,
@@ -986,9 +1246,18 @@ class Wrapper:
         elif inst.country:
             cmd += ["--country", inst.country]
         log(f"starting foxyvpn for {inst.uid}: {' '.join(cmd[1:])}")
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                start_new_session=True)
-        return Backend(proc, internal_port, tokens)
+        # foxyvpn logs to stderr with full timestamps: keep it per instance
+        # (append, so a restart continues the same file) instead of /dev/null.
+        log_path = self.backend_log(inst.uid)
+        _rotate_if_big(log_path, BACKEND_LOG_MAX_BYTES, BACKEND_LOG_KEEP_BYTES)
+        with open(log_path, "ab") as fh:
+            fh.write(f"--- wrapper spawn {_iso(time.time())} why={why} port={internal_port} ---\n".encode())
+            fh.flush()
+            proc = subprocess.Popen(cmd, stdout=fh, stderr=fh, start_new_session=True)
+        backend = Backend(proc, internal_port, tokens)
+        backend.why = why
+        EVENTS.emit("spawn", uid=inst.uid, why=why, pid=proc.pid, port=internal_port)
+        return backend
 
     async def wait_ready(self, port: int, timeout: float = BACKEND_READY_TIMEOUT) -> bool:
         deadline = time.monotonic() + timeout
@@ -1034,14 +1303,14 @@ class Wrapper:
         backend.stop()
 
     async def swap_backend(self, inst: Instance, tokens: list[str],
-                           internal_port: int) -> bool:
+                           internal_port: int, why: str = "swap") -> bool:
         """Start a replacement and move the relay over to it.
 
         The old instance keeps the connections it already carries; the relay
         only sends new ones to the replacement.
         """
         old = inst.backend
-        backend = self.spawn_backend(inst, tokens, internal_port)
+        backend = self.spawn_backend(inst, tokens, internal_port, why)
         if not await self.wait_ready(internal_port):
             log(f"  {inst.uid}: replacement failed to start, keeping the old instance")
             backend.stop()
@@ -1070,11 +1339,11 @@ class Wrapper:
         inst.tokens = tokens
         self.store.put_instance(inst)
 
-        front = Front(self.args.bind_host, inst.public_port)
+        front = Front(self.args.bind_host, inst.public_port, inst.uid)
         await front.start()
         inst.front = front
 
-        backend = self.spawn_backend(inst, tokens, inst.internal_port)
+        backend = self.spawn_backend(inst, tokens, inst.internal_port, why="create")
         inst.backend = backend
         if await self.wait_ready(inst.internal_port):
             front.point_at(("127.0.0.1", inst.internal_port))
@@ -1104,16 +1373,26 @@ class Wrapper:
     async def rotate_upstream(self, uid: str, country: str = "",
                               proxy: str = "") -> bool:
         """Point a client at a different upstream without dropping it."""
-        inst = self.instances.get(uid) or self.store.instance(uid)
-        if inst is None:
-            return False
         if proxy and country:
             raise ValueError("country and proxy are mutually exclusive")
         # Neither given means: fall back to the recommended (REC) server.
+        inst = self.instances.get(uid)
+        if inst is None:
+            inst = self.store.instance(uid)
+            if inst is None:
+                return False
+            # Startup probe still running: bring this uid up on the requested
+            # upstream.  Swapping a backend nobody serves would strand it and
+            # leave the caller without a tracked instance (HTTP 500).
+            inst.country = country
+            inst.proxy = proxy
+            if await self.restore_instance(inst) is None:
+                log(f"  {uid}: restore already in progress, upstream unchanged")
+            return True
         inst.country = country
         inst.proxy = proxy
         internal = self.store.next_port("internal_port", INTERNAL_PORT_BASE)
-        ok = await self.swap_backend(inst, inst.tokens, internal)
+        ok = await self.swap_backend(inst, inst.tokens, internal, why="rotate_upstream")
         if ok:
             what = proxy or country
             log(f"  {uid}: now using {what} (public port unchanged)")
@@ -1127,7 +1406,7 @@ class Wrapper:
             return False
         internal = self.store.next_port("internal_port", INTERNAL_PORT_BASE)
         old_tokens = list(inst.tokens)
-        ok = await self.swap_backend(inst, tokens, internal)
+        ok = await self.swap_backend(inst, tokens, internal, why="rotate_tokens")
         if ok:
             self.release_tokens(old_tokens)
         else:
@@ -1149,8 +1428,12 @@ class Wrapper:
                              if t in accounts), default=0)
                 limit = max((accounts[t].quota_max for t in inst.tokens
                              if t in accounts), default=0)
-                if limit and best < limit * ROTATE_QUOTA_FRACTION:
-                    log(f"  {inst.uid}: quota low ({best}/{limit}), rotating accounts")
+                any_alive = any(accounts[t].state == "assigned"
+                                and accounts[t].assigned_to == inst.uid
+                                for t in inst.tokens if t in accounts)
+                if not any_alive or (limit and best < limit * ROTATE_QUOTA_FRACTION):
+                    why = "all tokens dead" if not any_alive else f"quota low ({best}/{limit})"
+                    log(f"  {inst.uid}: {why}, rotating accounts")
                     await self.rotate_tokens(inst)
                     await asyncio.sleep(1.0)
 
@@ -1162,14 +1445,42 @@ class Wrapper:
             if inst.backend is not None and not inst.backend.alive():
                 log(f"  {inst.uid}: foxyvpn exited, restarting")
                 internal = self.store.next_port("internal_port", INTERNAL_PORT_BASE)
-                await self.swap_backend(inst, inst.tokens, internal)
+                await self.swap_backend(inst, inst.tokens, internal, why="supervise")
+
+    async def watch_backends(self) -> None:
+        """Note each backend exit the second it happens.
+
+        supervise() only looks once per poll interval; by then the exact
+        exit time and status are all there is to explain the gap.  poll()
+        reaps the child and Popen keeps the status, so supervise still sees
+        the same dead process.  Recording only: restart timing is unchanged."""
+        while True:
+            await asyncio.sleep(EXIT_POLL_SECONDS)
+            for inst in list(self.instances.values()):
+                backend = inst.backend
+                if backend is not None and backend.exited_at is None:
+                    code = backend.proc.poll()
+                    if code is not None:
+                        backend.exited_at = time.time()
+                        ran = backend.exited_at - backend.started_at
+                        log(f"  {inst.uid}: foxyvpn exited (code={code}) after {ran:.0f}s")
+                        EVENTS.emit("exit", uid=inst.uid, why=backend.why, pid=backend.proc.pid,
+                                    code=code, ran_s=round(ran))
+                if inst.front is not None:
+                    inst.front.flush_stats()
 
     # -- startup ------------------------------------------------------------
 
     def kill_our_backends(self) -> None:
-        """Kill foxyvpn processes we started earlier but no longer track."""
+        """Kill foxyvpn processes we started earlier but no longer track.
+
+        start() restores instances right after this, and each restore binds
+        the row's internal port: a SIGTERM'd predecessor that has not exited
+        yet still holds that port, and the replacement then dies at startup
+        with EADDRINUSE.  So wait for the pids to go away (SIGKILL after a
+        short grace) before returning."""
         marker = str(self.args.pool_dir)
-        killed = 0
+        pids: list[int] = []
         for name in os.listdir("/proc"):
             if not name.isdigit():
                 continue
@@ -1182,22 +1493,48 @@ class Wrapper:
                 continue
             with contextlib.suppress(Exception):
                 os.kill(int(name), signal.SIGTERM)
-                killed += 1
-        if killed:
-            log(f"stopped {killed} leftover foxyvpn process(es)")
+                pids.append(int(name))
+        if not pids:
+            return
+        log(f"stopped {len(pids)} leftover foxyvpn process(es)")
+        deadline = time.monotonic() + KILL_BACKENDS_GRACE
+        while pids and time.monotonic() < deadline:
+            pids = [pid for pid in pids if os.path.exists(f"/proc/{pid}")]
+            if pids:
+                time.sleep(0.1)
+        for pid in pids:
+            with contextlib.suppress(Exception):
+                os.kill(pid, signal.SIGKILL)
+        if pids:
+            log(f"killed {len(pids)} leftover foxyvpn process(es) that ignored SIGTERM")
 
-    async def start(self) -> None:
-        self.refresh_accounts()
-        await self.probe_quota()
-        self.kill_our_backends()
-        for inst in self.store.instances():
-            tokens = inst.tokens
-            if not tokens:
-                tokens = self.allocate_tokens(inst.uid, TOKENS_PER_INSTANCE)
-            front = Front(self.args.bind_host, inst.public_port)
+    async def restore_instance(self, inst: Instance) -> Instance | None:
+        """Bring a store-backed instance up: front, token set, backend.
+
+        Idempotent and also used mid-startup: a client can /register or
+        /country an uid while probe_quota is still running, and must get
+        that same instance (same public port) rather than a second one.
+        Returns the tracked instance, or None when another coroutine is
+        already binding its front."""
+        if inst.uid in self.instances:
+            return self.instances[inst.uid]
+        if inst.uid in self._restoring:
+            return None
+        self._restoring.add(inst.uid)
+        try:
+            accounts = {a.token: a for a in self.store.accounts()}
+            # probe_quota above just marked revoked tokens dead; drop them
+            # from the restored set and top up with verified-free accounts
+            tokens = [t for t in inst.tokens
+                      if t in accounts and accounts[t].state == "assigned"
+                      and accounts[t].assigned_to == inst.uid]
+            missing = TOKENS_PER_INSTANCE - len(tokens)
+            if missing > 0:
+                tokens += self.allocate_tokens(inst.uid, missing)
+            front = Front(self.args.bind_host, inst.public_port, inst.uid)
             await front.start()
             inst.front = front
-            backend = self.spawn_backend(inst, tokens, inst.internal_port)
+            backend = self.spawn_backend(inst, tokens, inst.internal_port, why="restore")
             inst.backend = backend
             if await self.wait_ready(inst.internal_port):
                 front.point_at(("127.0.0.1", inst.internal_port))
@@ -1207,17 +1544,35 @@ class Wrapper:
             self.store.put_instance(inst)
             self.instances[inst.uid] = inst
             log(f"  {inst.uid}: restored on {self.args.bind_host}:{inst.public_port}")
+        finally:
+            self._restoring.discard(inst.uid)
+        return inst
+
+    async def start(self) -> None:
+        self.refresh_accounts()
+        await self.probe_quota()
+        self.kill_our_backends()
+        for inst in self.store.instances():
+            # restore is idempotent: a client that already /registered or
+            # /country'd this uid during the probe is tracked and skipped
+            await self.restore_instance(inst)
 
     async def main_loop(self) -> None:
         while True:
             await asyncio.sleep(self.args.poll_interval)
-            try:
-                self.refresh_accounts()
-                await self.probe_quota()
-                await self.supervise()
-                await self.check_rotations()
-            except Exception as exc:  # noqa: BLE001
-                log(f"poll cycle failed: {exc}")
+            EVENTS.rotate_if_big()
+            self.rotate_backend_logs()
+            # Each stage is isolated: a crash in one must not skip the rest
+            # (a skipped heal/rotate leaves dead instances stuck forever).
+            for stage in (self.refresh_accounts, self.probe_quota,
+                          self.supervise, self.heal_dead_assignments,
+                          self.check_rotations):
+                try:
+                    r = stage()
+                    if asyncio.iscoroutine(r):
+                        await r
+                except Exception as exc:  # noqa: BLE001
+                    log(f"poll stage {stage.__name__} failed: {exc!r}")
 
     # -- HTTP ---------------------------------------------------------------
 
@@ -1242,11 +1597,16 @@ class Wrapper:
             uid = one.get("uid", "").strip()
             if not uid:
                 return 400, "text/plain", "uid is required\n"
-            if uid in self.instances:
-                inst = self.instances[uid]
-                return 200, "application/json", json.dumps(self._instance_json(inst), indent=2)
-            inst = await self.create_instance(uid, one.get("country", ""),
-                                              one.get("proxy", ""))
+            inst = self.instances.get(uid)
+            if inst is None:
+                stored = self.store.instance(uid)
+                if stored is not None:
+                    # startup probe in progress: bring the stored instance up
+                    # on its own port instead of creating a second one
+                    inst = await self.restore_instance(stored) or stored
+            if inst is None:
+                inst = await self.create_instance(uid, one.get("country", ""),
+                                                  one.get("proxy", ""))
             return 200, "application/json", json.dumps(self._instance_json(inst), indent=2)
         if path == "/delete":
             uid = one.get("uid", "").strip()
@@ -1272,7 +1632,9 @@ class Wrapper:
                 return 400, "text/plain", f"{exc}\n"
             if not ok:
                 return 404, "text/plain", "no such client\n"
-            inst = self.instances[uid]
+            inst = self.instances.get(uid) or self.store.instance(uid)
+            if inst is None:
+                return 404, "text/plain", "no such client\n"
             return 200, "application/json", json.dumps(self._instance_json(inst), indent=2)
         return 404, "text/plain", "not found\n"
 
@@ -1343,6 +1705,7 @@ class Wrapper:
                 "free": sum(1 for a in accounts if a.state == "free"),
                 "assigned": sum(1 for a in accounts if a.state == "assigned"),
                 "dead": sum(1 for a in accounts if a.state == "dead"),
+                "quarantined": sum(1 for a in accounts if a.state == "quarantined"),
                 "quota_left_bytes": sum(a.quota_left for a in accounts),
             },
         }
@@ -1374,6 +1737,7 @@ class Wrapper:
                 "free": sum(1 for a in accounts if a.state == "free"),
                 "assigned": sum(1 for a in accounts if a.state == "assigned"),
                 "dead": sum(1 for a in accounts if a.state == "dead"),
+                "quarantined": sum(1 for a in accounts if a.state == "quarantined"),
             },
         }
 
@@ -1512,6 +1876,8 @@ def main(argv: list[str] | None = None) -> int:
 
     os.makedirs(args.pool_dir, exist_ok=True)
     os.chmod(args.pool_dir, 0o700)
+    global EVENTS
+    EVENTS = EventLog(os.path.join(args.pool_dir, "events.jsonl"))
     for path in (args.db,):
         if os.path.exists(path):
             os.chmod(path, 0o600)
@@ -1532,8 +1898,12 @@ def main(argv: list[str] | None = None) -> int:
         log("web ui disabled (no --ui-token)")
 
     async def run() -> None:
-        await wrapper.start()
-        await wrapper.main_loop()
+        watch = loop.create_task(wrapper.watch_backends())
+        try:
+            await wrapper.start()
+            await wrapper.main_loop()
+        finally:
+            watch.cancel()
 
     try:
         loop.run_until_complete(run())

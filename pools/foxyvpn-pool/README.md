@@ -211,6 +211,31 @@ Two consequences worth saying out loud:
 Backend listeners are loopback-only; the token files and the state DB must
 stay `0600`.
 
+## 🔎 Observability
+
+The wrapper keeps two records under its pool directory, both with full UTC
+timestamps (the console log carries none):
+
+- `events.jsonl` — one JSON object per lifecycle fact: `spawn` (with `why`:
+  create / restore / rotate_upstream / rotate_tokens / heal / supervise),
+  `exit` (the second a backend process dies, with its exit code and how
+  long it ran), `front` (per public port, at most once a minute while
+  clients fail: dial refused, SOCKS reply timeout, request sent but never
+  answered, client that never spoke) and `probe_cycle` (token check totals).
+- `logs/<uid>-<hash>.log` — each backend's own log (pass renewals,
+  keepalive failures, tunnel errors), appended across restarts.
+
+A port that stopped serving is read off the two together: the `exit` line
+gives the moment and the code, the backend log the reason, the `front`
+lines what clients saw and for how long.
+
+```console
+$ jq -c 'select(.uid=="laptop")' events.jsonl
+$ tail -n 50 logs/laptop-*.log
+```
+
+Both rotate at a few MB; the previous tail stays as `.1`.
+
 ## 🧩 Layout
 
 ```
