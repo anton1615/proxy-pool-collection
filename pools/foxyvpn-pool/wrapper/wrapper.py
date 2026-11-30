@@ -83,6 +83,7 @@ KILL_REQ_GRACE = float(os.environ.get("KILL_REQ_GRACE", 30))     # 請求已送�
 PROBE_CONCURRENCY = 6
 BACKEND_READY_TIMEOUT = 30.0
 START_ATTEMPTS = 3                  # spawns per start; each after a death gets a fresh port
+MAX_PORT_SKIPS = 20                 # taken ports to step over before spawning anyway
 KILL_BACKENDS_GRACE = 5.0   # wait for old backends to release their ports
 RECOVERY_BACKOFF = (15.0, 60.0, 180.0, 300.0)  # delay before the next attempt, by attempt count
 RECOVERY_STABLE_SECONDS = 300.0                # a replacement must live this long to reset backoff
@@ -1292,8 +1293,9 @@ class Wrapper:
     async def wait_ready(self, backend: Backend, timeout: float = BACKEND_READY_TIMEOUT) -> bool:
         """True once the backend accepts connections.  One that exits while
         starting (upstream hangup during setup) ends the wait at once instead
-        of burning the whole timeout, and a listener that answers after that
-        exit belongs to somebody else, so it does not count."""
+        of burning the whole timeout, and a listener that answers before this
+        backend has bound its port belongs to somebody else, so it does not
+        count."""
         deadline = time.monotonic() + timeout
         while True:
             try:
@@ -1302,7 +1304,7 @@ class Wrapper:
                 writer.close()
                 with contextlib.suppress(Exception):
                     await writer.wait_closed()
-                return backend.proc.poll() is None
+                return backend.proc.poll() is None and self._owns_listener(backend.port, backend.proc.pid)
             except (OSError, asyncio.TimeoutError):
                 pass
             if backend.proc.poll() is not None or time.monotonic() >= deadline:
@@ -1322,6 +1324,25 @@ class Wrapper:
                 return False
             return True
 
+    @staticmethod
+    def _owns_listener(port: int, pid: int) -> bool:
+        """Whether pid holds the listening socket on 127.0.0.1:port (Linux
+        /proc)."""
+        want = ":%04X" % port
+        try:
+            with open("/proc/net/tcp", encoding="ascii") as fh:
+                inodes = {"socket:[%s]" % f[9] for f in
+                          (line.split() for line in fh.readlines()[1:])
+                          if f[1].endswith(want) and f[3] == "0A"}
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            return True          # no /proc to consult: the port answering is all there is
+        for fd in fds:
+            with contextlib.suppress(OSError):
+                if os.readlink(f"/proc/{pid}/fd/{fd}") in inodes:
+                    return True
+        return False
+
     async def start_backend(self, inst: Instance, tokens: list[str], port: int,
                             why: str) -> tuple[Backend, bool]:
         """Spawn until a backend is ready, each attempt on a port nothing
@@ -1331,9 +1352,11 @@ class Wrapper:
         is what recovery keys on."""
         backend = None
         for attempt in range(START_ATTEMPTS):
-            if not self._port_free(port):
+            skips = 0
+            while not self._port_free(port) and skips < MAX_PORT_SKIPS:
                 log(f"  {inst.uid}: port {port} is taken, trying the next one")
                 port = self.store.next_port("internal_port", INTERNAL_PORT_BASE)
+                skips += 1
             backend = self.spawn_backend(inst, tokens, port, why)
             if await self.wait_ready(backend, BACKEND_READY_TIMEOUT):
                 return backend, True

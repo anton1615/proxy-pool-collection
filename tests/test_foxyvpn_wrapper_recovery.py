@@ -5,6 +5,7 @@ tick), with the freshest usable tokens, under a per-instance swap lock.
 """
 
 import asyncio
+import os
 import textwrap
 import time
 import unittest
@@ -51,6 +52,11 @@ CRASH_TWICE_BACKEND = textwrap.dedent("""\
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind((host, int(port)))
     s.listen(8)
+    time.sleep(30)
+""")
+
+SLEEP_ONLY_BACKEND = textwrap.dedent("""\
+    import time
     time.sleep(30)
 """)
 
@@ -251,11 +257,23 @@ class ExitRecoveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(e["attempt"], e["ok"]) for e in recovered], [(1, True)],
                          "the second spawn belongs to the first attempt, no backoff rung")
 
-    async def test_taken_port_is_skipped_before_spawning(self):
+    async def test_taken_ports_are_skipped_before_spawning(self):
         r = RecoveryHarness(self, LISTENING_BACKEND)
         inst = await r.instance()
-        taken = free_port()
-        server = await asyncio.start_server(lambda reader, writer: writer.close(), "127.0.0.1", taken)
+        servers = []
+        for _ in range(10):             # a free pair of consecutive ports
+            taken = free_port()
+            try:
+                for port in (taken, taken + 1):
+                    servers.append(await asyncio.start_server(
+                        lambda reader, writer: writer.close(), "127.0.0.1", port))
+                break
+            except OSError:
+                for server in servers:
+                    server.close()
+                servers = []
+        else:
+            self.fail("no free pair of consecutive ports")
         r.wrapper.store.db.execute(
             "INSERT INTO meta(key,value) VALUES('internal_port',?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(taken),))
@@ -263,12 +281,31 @@ class ExitRecoveryTest(unittest.IsolatedAsyncioTestCase):
         try:
             self.assertTrue(await r.wrapper.rotate_upstream(inst.uid, "JP"))
         finally:
+            for server in servers:
+                server.close()
+            for server in servers:
+                await server.wait_closed()
+        spawned = [e["port"] for e in r.spawns("rotate_upstream")]
+        self.assertNotIn(taken, spawned)
+        self.assertNotIn(taken + 1, spawned)
+        self.assertEqual(inst.backend.port, taken + 2)
+        self.assertEqual(inst.front.backend, ("127.0.0.1", taken + 2))
+        self.assertTrue(inst.backend.alive())
+
+    @unittest.skipUnless(os.path.exists("/proc/net/tcp"), "needs Linux /proc")
+    async def test_a_foreign_listener_on_the_port_is_not_ready(self):
+        r = RecoveryHarness(self, SLEEP_ONLY_BACKEND)   # never binds anything
+        inst = await r.instance()
+        taken = free_port()
+        server = await asyncio.start_server(lambda reader, writer: writer.close(), "127.0.0.1", taken)
+        backend = r.wrapper.spawn_backend(inst, inst.tokens, taken, why="test")
+        try:
+            self.assertFalse(await r.wrapper.wait_ready(backend, 0.6),
+                             "the port answers, but it is not this backend's listener")
+        finally:
             server.close()
             await server.wait_closed()
-        self.assertNotIn(taken, [e["port"] for e in r.spawns("rotate_upstream")])
-        self.assertEqual(inst.backend.port, taken + 1)
-        self.assertEqual(inst.front.backend, ("127.0.0.1", taken + 1))
-        self.assertTrue(inst.backend.alive())
+            backend.stop()
 
 
 class TokenRefreshTest(unittest.IsolatedAsyncioTestCase):
