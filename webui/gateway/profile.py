@@ -105,22 +105,27 @@ def _node(cfg, name, path):
             "tls": True, "network": "ws", "ws-opts": {"path": path}}
 
 
-def build_profile(cfg):
-    """The subscription as JSON text, built from the instances alive now.
-
-    A pool without instances gets no nodes and no group. What the shell read
-    raises propagates.
-    """
+def build_profile_from(found, cfg):
+    """The subscription as JSON text for the instances given per pool id, in
+    the order listed. A pool without instances gets no nodes and no group."""
     nodes, groups = [], []
     for pool in POOLS:
-        found = instances(pool, cfg)
-        if not found:
+        listed = found.get(pool) or []
+        if not listed:
             continue
-        names = [node_name(pool, inst["uid"]) for inst in found]
+        names = [node_name(pool, inst["uid"]) for inst in listed]
         nodes += [_node(cfg, name, node_path(pool, inst["uid"], cfg))
-                  for name, inst in zip(names, found)]
+                  for name, inst in zip(names, listed)]
         groups.append({"name": POOLS[pool].group, "type": "select", "proxies": names})
     groups.append({"name": PROXY_GROUP, "type": "select",
                    "proxies": [group["name"] for group in groups]})
     return json.dumps({"proxies": nodes, "proxy-groups": groups,
                        "rules": ["MATCH,%s" % PROXY_GROUP]}, indent=2)
+
+
+def build_profile(cfg):
+    """The subscription as JSON text, built from the instances alive now.
+
+    What the shell read raises propagates.
+    """
+    return build_profile_from({pool: instances(pool, cfg) for pool in POOLS}, cfg)
