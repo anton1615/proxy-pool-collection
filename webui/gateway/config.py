@@ -17,7 +17,8 @@ INT_KEYS = ("public_port", "http_port", "relay_port", "controller_port",
             "relay_max_connections", "header_timeout", "idle_timeout", "max_body_bytes")
 STRING_KEYS = tuple(key for key in KEYS if key not in INT_KEYS)
 # Values the example config carries; a config still holding one does not start.
-PLACEHOLDERS = ("REPLACE_ME", "example.com", "your Funnel hostname")
+PLACEHOLDERS = ("REPLACE_ME", "example.com", "your Funnel hostname",
+                "00000000-0000-4000-8000-000000000000", "00000000-0000-4000-8000-000000000001")
 
 _UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.IGNORECASE)
 # Bech32 body of an X25519 recipient: 52 data characters and a 6-character checksum.

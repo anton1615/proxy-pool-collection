@@ -1,7 +1,7 @@
 {
   "_about": "Copy to a file outside the checkout, replace every placeholder, and point PPC_GATEWAY_CONFIG at that file; the gateway refuses to start on these values. prefix and vless_uuid are two different UUIDs. age_recipient is the owner's age public key. shell_url is the reverse-proxy shell (scheme, host, port). public_host and public_port are the public address the subscription points at. http_port and relay_port are the two loopback ports that Funnel feeds.",
-  "prefix": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-  "vless_uuid": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+  "prefix": "00000000-0000-4000-8000-000000000000",
+  "vless_uuid": "00000000-0000-4000-8000-000000000001",
   "basic_user": "REPLACE_ME",
   "basic_pass": "REPLACE_ME",
   "age_recipient": "REPLACE_ME",
