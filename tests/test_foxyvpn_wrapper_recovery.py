@@ -36,6 +36,24 @@ ALWAYS_CRASH_BACKEND = textwrap.dedent("""\
     sys.exit(1)
 """)
 
+CRASH_TWICE_BACKEND = textwrap.dedent("""\
+    import os, socket, sys, time
+    flag = os.path.join(os.path.dirname(os.path.abspath(__file__)), "launches")
+    n = int(open(flag).read() or 0) if os.path.exists(flag) else 0
+    open(flag, "w").write(str(n + 1))
+    if n < 2:
+        time.sleep(0.2)
+        print("proxy pass renewal blocked for 120s, exiting", file=sys.stderr, flush=True)
+        sys.exit(1)
+    i = sys.argv.index("--listen")
+    host, port = sys.argv[i + 1].rsplit(":", 1)
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((host, int(port)))
+    s.listen(8)
+    time.sleep(30)
+""")
+
 SELFDESTRUCT_BACKEND = textwrap.dedent("""\
     import socket, sys, time
     i = sys.argv.index("--listen")
@@ -149,9 +167,11 @@ class ExitRecoveryTest(unittest.IsolatedAsyncioTestCase):
             if n > len(observed):
                 observed.extend([time.monotonic() - started] * (n - len(observed)))
             await asyncio.sleep(0.05)
-        self.assertGreaterEqual(len(observed), 2, "recovery must retry after an exit")
-        # second rung is 0.6s; a 0s ladder would retry every ~0.3s
-        self.assertGreaterEqual(observed[1] - observed[0], 0.5)
+        self.assertGreaterEqual(len(observed), 4, "recovery must retry after a failed attempt")
+        # one attempt retries a start death at once (START_ATTEMPTS spawns in a
+        # row); the 0.6s rung separates attempts, so the next one waits for it
+        rung = r.w.START_ATTEMPTS
+        self.assertGreaterEqual(observed[rung] - observed[rung - 1], 0.5)
 
     async def test_replaced_instance_is_not_touched(self):
         r = RecoveryHarness(self, CRASH_ONCE_BACKEND)
@@ -211,6 +231,44 @@ class ExitRecoveryTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(1.0)
         self.assertEqual(r.spawns("recover"), [])
         self.assertNotIn(inst.uid, r.wrapper.instances)
+
+    async def test_start_death_is_retried_on_a_fresh_port_within_the_attempt(self):
+        r = RecoveryHarness(self, CRASH_TWICE_BACKEND)
+        inst = await r.instance()          # launch 1 dies: the exit that schedules recovery
+        r.watch()
+        started = time.monotonic()
+        while (len(r.spawns("recover")) < 2 or inst.backend.why != "recover"
+               or not inst.backend.alive()):
+            if time.monotonic() - started > 5:
+                self.fail("no live replacement within 5s")
+            await asyncio.sleep(0.05)
+        self.assertLess(time.monotonic() - started, 3.0)
+        ports = [e["port"] for e in r.spawns("recover")]
+        self.assertNotEqual(ports[0], ports[1], "a dead start must not reuse its port")
+        self.assertEqual(inst.backend.port, ports[1])
+        self.assertEqual(inst.front.backend, ("127.0.0.1", ports[1]))
+        recovered = [e for e in read_events(r.h.events_path) if e["ev"] == "recovery"]
+        self.assertEqual([(e["attempt"], e["ok"]) for e in recovered], [(1, True)],
+                         "the second spawn belongs to the first attempt, no backoff rung")
+
+    async def test_taken_port_is_skipped_before_spawning(self):
+        r = RecoveryHarness(self, LISTENING_BACKEND)
+        inst = await r.instance()
+        taken = free_port()
+        server = await asyncio.start_server(lambda reader, writer: writer.close(), "127.0.0.1", taken)
+        r.wrapper.store.db.execute(
+            "INSERT INTO meta(key,value) VALUES('internal_port',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(taken),))
+        r.wrapper.store.db.commit()
+        try:
+            self.assertTrue(await r.wrapper.rotate_upstream(inst.uid, "JP"))
+        finally:
+            server.close()
+            await server.wait_closed()
+        self.assertNotIn(taken, [e["port"] for e in r.spawns("rotate_upstream")])
+        self.assertEqual(inst.backend.port, taken + 1)
+        self.assertEqual(inst.front.backend, ("127.0.0.1", taken + 1))
+        self.assertTrue(inst.backend.alive())
 
 
 class TokenRefreshTest(unittest.IsolatedAsyncioTestCase):

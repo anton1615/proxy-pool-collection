@@ -252,6 +252,10 @@ tick. Recovery:
 - backs off per instance: 0 s for the first exit, then 15 s, 60 s, 180 s,
   capped at 300 s. The ladder resets only after a replacement has stayed
   alive for `RECOVERY_STABLE_SECONDS` (300 s);
+- a backend that dies while starting (upstream hangup during setup, a port
+  already taken) is retried at once on a fresh port — up to `START_ATTEMPTS`
+  (3) spawns per attempt — instead of waiting out `BACKEND_READY_TIMEOUT`
+  (30 s); country switches and restores start their backend the same way;
 - events `recovery` per attempt (`attempt`, `ok`, `degraded`, `delay`) and
   `spawn why=recover` for each replacement. `degraded=true` means the free
   pool could not refill the set; the survivors keep serving.

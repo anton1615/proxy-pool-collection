@@ -82,6 +82,7 @@ KILL_RESP_GRACE = float(os.environ.get("KILL_RESP_GRACE", 15))   # rotate 後,�
 KILL_REQ_GRACE = float(os.environ.get("KILL_REQ_GRACE", 30))     # 請求已送、等首位元組的連線保留至少此秒數
 PROBE_CONCURRENCY = 6
 BACKEND_READY_TIMEOUT = 30.0
+START_ATTEMPTS = 3                  # spawns per start; each after a death gets a fresh port
 KILL_BACKENDS_GRACE = 5.0   # wait for old backends to release their ports
 RECOVERY_BACKOFF = (15.0, 60.0, 180.0, 300.0)  # delay before the next attempt, by attempt count
 RECOVERY_STABLE_SECONDS = 300.0                # a replacement must live this long to reset backoff
@@ -1288,19 +1289,60 @@ class Wrapper:
         EVENTS.emit("spawn", uid=inst.uid, why=why, pid=proc.pid, port=internal_port)
         return backend
 
-    async def wait_ready(self, port: int, timeout: float = BACKEND_READY_TIMEOUT) -> bool:
+    async def wait_ready(self, backend: Backend, timeout: float = BACKEND_READY_TIMEOUT) -> bool:
+        """True once the backend accepts connections.  One that exits while
+        starting (upstream hangup during setup) ends the wait at once instead
+        of burning the whole timeout, and a listener that answers after that
+        exit belongs to somebody else, so it does not count."""
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        while True:
             try:
                 reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection("127.0.0.1", port), timeout=1.0)
+                    asyncio.open_connection("127.0.0.1", backend.port), timeout=1.0)
                 writer.close()
                 with contextlib.suppress(Exception):
                     await writer.wait_closed()
-                return True
+                return backend.proc.poll() is None
             except (OSError, asyncio.TimeoutError):
-                await asyncio.sleep(0.2)
-        return False
+                pass
+            if backend.proc.poll() is not None or time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.2)
+
+    @staticmethod
+    def _port_free(port: int) -> bool:
+        """Whether a backend can bind 127.0.0.1:port now.  The internal range
+        sits inside the kernel's ephemeral range, so the source port of a
+        loopback relay can be in the way."""
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                return False
+            return True
+
+    async def start_backend(self, inst: Instance, tokens: list[str], port: int,
+                            why: str) -> tuple[Backend, bool]:
+        """Spawn until a backend is ready, each attempt on a port nothing
+        holds yet.  A backend can die while starting (upstream hangup during
+        setup), which used to cost the whole ready timeout per attempt.
+        Returns the last backend spawned and whether it is ready; a dead one
+        is what recovery keys on."""
+        backend = None
+        for attempt in range(START_ATTEMPTS):
+            if not self._port_free(port):
+                log(f"  {inst.uid}: port {port} is taken, trying the next one")
+                port = self.store.next_port("internal_port", INTERNAL_PORT_BASE)
+            backend = self.spawn_backend(inst, tokens, port, why)
+            if await self.wait_ready(backend, BACKEND_READY_TIMEOUT):
+                return backend, True
+            backend.stop()
+            log(f"  {inst.uid}: backend did not come up on port {port} "
+                f"(exit code {backend.proc.poll()}), attempt {attempt + 1}/{START_ATTEMPTS}")
+            if attempt + 1 < START_ATTEMPTS:
+                port = self.store.next_port("internal_port", INTERNAL_PORT_BASE)
+        return backend, False
 
     async def retire_backend(self, inst: Instance, backend: Backend | None) -> None:
         """Wait for the old backend's connections to drain, then stop it.
@@ -1354,16 +1396,15 @@ class Wrapper:
         """
         old = inst.backend
         replaced = list(inst.tokens)
-        backend = self.spawn_backend(inst, tokens, internal_port, why)
-        if not await self.wait_ready(internal_port, BACKEND_READY_TIMEOUT):
+        backend, ready = await self.start_backend(inst, tokens, internal_port, why)
+        if not ready:
             log(f"  {inst.uid}: replacement failed to start, keeping the old instance")
-            backend.stop()
             return None
         inst.backend = backend
         if inst.front is not None:
-            inst.front.point_at(("127.0.0.1", internal_port))
+            inst.front.point_at(("127.0.0.1", backend.port))
         inst.tokens = tokens
-        inst.internal_port = internal_port
+        inst.internal_port = backend.port
         inst.rotated_at = time.time()
         self.store.put_instance(inst)
         asyncio.create_task(self.retire_backend(inst, old))
@@ -1394,7 +1435,7 @@ class Wrapper:
                 log(f"  {uid}: ready on {self.args.bind_host}:{inst.public_port} "
                     f"({len(tokens)} accounts)")
             else:
-                log(f"  {uid}: foxyvpn did not come up on port {inst.internal_port}")
+                log(f"  {uid}: foxyvpn did not come up on port {inst.backend.port}")
             self.instances[uid] = inst
         return inst
 
@@ -1403,11 +1444,13 @@ class Wrapper:
         front = Front(self.args.bind_host, inst.public_port, inst.uid)
         await front.start()
         inst.front = front
-        inst.backend = self.spawn_backend(inst, tokens, inst.internal_port, why)
-        if await self.wait_ready(inst.internal_port, BACKEND_READY_TIMEOUT):
-            front.point_at(("127.0.0.1", inst.internal_port))
-            return True
-        return False
+        backend, ready = await self.start_backend(inst, tokens, inst.internal_port, why)
+        inst.backend = backend          # a dead one is what recovery keys on
+        if not ready:
+            return False
+        inst.internal_port = backend.port
+        front.point_at(("127.0.0.1", backend.port))
+        return True
 
     async def delete_instance(self, uid: str) -> bool:
         async with self.swap_lock(uid):
