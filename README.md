@@ -201,6 +201,223 @@ GET /delete?uid=<name>      # release the port
 All responses are JSON; no auth (trust boundary = the network, like the pools).
 See `shared-mihomo/api/register.service.example` for the systemd unit.
 
+## 🌐 Public gateway (Tailscale Funnel)
+
+`webui/gateway/` is a separate stdlib service in front of the shell, published
+to the internet through Tailscale Funnel: it opens the dashboard, the control
+endpoints, and phone traffic from FlClash to the owner, behind one secret path
+prefix. `webui/server.py` and the pools are untouched, and tailnet access
+stays exactly as it is.
+
+### What it exposes
+
+The gateway binds the loopback address only; Funnel is the only way in. Two
+Funnel listeners feed its two ports:
+
+| Request on your Funnel hostname | Funnel listener → gateway port | Serves |
+|---|---|---|
+| `/<prefix>/sub` | `--https 443` → `http_port` (example `17878`) | The subscription, age-encrypted; no other credential |
+| `/<prefix>/` and every other path under the prefix | `--https 443` → `http_port` | The webui and every pool API, behind HTTP Basic auth |
+| `/<prefix>/vless/<pool>/<uid>` | `--tls-terminated-tcp 8443` → `relay_port` (example `17879`) | VLESS over WebSocket: one node per pool instance |
+
+Every other request, the root included, gets an empty `404` and reaches
+nothing. A request under the prefix without the Basic credential gets an
+empty `401`.
+
+### Secrets
+
+Three secrets protect this surface, each replaceable on its own, and nothing
+else does: the path prefix, the Basic credential, and the VLESS UUID.
+Generate each from a CSPRNG:
+
+```bash
+python3 -c 'import uuid; print(uuid.uuid4())'        # prefix
+python3 -c 'import uuid; print(uuid.uuid4())'        # vless_uuid: run again, a different UUID
+python3 -c 'import secrets; print(secrets.token_hex(32))'  # basic_pass: 32 random bytes
+age-keygen -o key.txt                                      # on a workstation, never on the pool host
+```
+
+- The prefix must be lowercase, which `uuid.uuid4()` prints.
+- `age-keygen` prints `Public key: age1…`: that is `age_recipient`. `key.txt`
+  holds the matching secret key (`AGE-SECRET-KEY-1…`); it stays on the
+  workstation and goes only into FlClash.
+- `basic_pass` must carry at least 16 random bytes; `token_hex(32)` gives 32.
+  A human-chosen password is outside the threat model.
+
+### Config
+
+The gateway reads one JSON file, named by `PPC_GATEWAY_CONFIG`, and refuses
+to start on the example values. Keep the config and the state directory
+**outside the checkout** — `scripts/sanitize_scan.py` reads every file under
+`webui/` — with the config at mode `0600` and both owned by the user the
+gateway runs as:
+
+```bash
+sudo install -d -m 0700 -o proxy /etc/ppc-gateway /var/lib/ppc-gateway/state
+sudo install -m 0600 -o proxy webui/gateway/config.example.json /etc/ppc-gateway/config.json
+sudoedit /etc/ppc-gateway/config.json
+```
+
+Then fill in, beyond the secrets:
+
+- `shell_url` is the shell the gateway forwards to. It must name an address
+  the shell accepts connections on **and** that passes the shell's
+  `host_allowlist` — the gateway sends `Host:` with the host of `shell_url`.
+  With the stock `webui/config.json` that is `http://127.0.0.1:8787`. A shell
+  that listens on its tailnet address needs a **second shell instance for the
+  gateway alone**: the same `pools` config, `listen` on `127.0.0.1`, another
+  `port`, and that loopback address in `host_allowlist`; start it with
+  `PPC_CONFIG` pointing at that copy, and point `shell_url` at it. The
+  tailnet shell keeps its own config.
+- The shell's config must carry every pool the gateway reads — `foxy`, `urn`,
+  `ws`, and `vg`. A pool the shell does not know makes every `/sub` answer
+  `502` until its config does.
+- `public_host` is your Funnel hostname — the `.ts.net` name that
+  `tailscale funnel status` prints, without the scheme. `public_port` is the
+  Funnel `--tls-terminated-tcp` port (8443 in the example) that feeds the
+  relay, and the port on every VLESS node.
+- `state_dir` is where the gateway writes its own mihomo config and its
+  listener-port map: `/var/lib/ppc-gateway/state` above.
+- `mihomo_bin` is the gateway's own mihomo binary, no older than the version
+  the repository already documents: **v1.19.31**
+  (`shared-mihomo/mihomo/config.yaml.example`). Leave it empty and
+  the gateway only talks to an existing controller on `controller_port`.
+- The example loopback ports `17878`–`17980` overlap no port the repository
+  documents.
+  `listener_port_base`–`listener_port_max` must leave one port for every
+  instance of all pools: the example range holds 100, and a host with more
+  instances needs a wider one.
+
+### Publish with Tailscale Funnel
+
+Funnel needs MagicDNS, HTTPS certificates, and the Funnel node attribute on
+the tailnet; the first `tailscale funnel` run asks you to approve enabling it
+and sets up the latter two ([Funnel docs][ts-funnel]). On the pool host,
+start the gateway, then publish both listeners:
+
+```bash
+tailscale funnel --bg --https=443 http://127.0.0.1:17878
+tailscale funnel --bg --tls-terminated-tcp=8443 tcp://127.0.0.1:17879
+tailscale funnel status
+```
+
+- `--https=443` is Funnel's HTTP mode: webui, API, and subscription.
+- `--tls-terminated-tcp=8443` is the TLS-terminated TCP passthrough that
+  feeds the relay. Funnel's HTTP mode carries WebSockets unreliably, so proxy
+  traffic takes this second port.
+- `--bg` keeps both listeners across reboots and `tailscale down` / `up`.
+- No `--proxy-protocol`: the gateway reads plain HTTP and plain TCP.
+- Funnel serves HTTPS on 443, 8443, and 10000 only. When another service holds
+  443, publish with `--https=10000` and import
+  `https://<your Funnel hostname>:10000/<prefix>/sub`; the examples keep 443.
+
+Funnel is in beta and its CLI changed in 1.52; the
+[`tailscale funnel` reference][ts-funnel-cli] is authoritative for these
+flags.
+
+To withdraw both listeners — the live check does so on any failure:
+
+```bash
+tailscale funnel --https=443 off
+tailscale funnel --tls-terminated-tcp=8443 off
+tailscale funnel status    # lists nothing
+```
+
+`tailscale funnel reset` clears the whole Funnel configuration at once.
+
+### Import into FlClash
+
+The subscription is encrypted to your age public key, so a leaked profile URL
+yields ciphertext only. In FlClash, add a profile of type **URL**:
+
+- URL: `https://<your Funnel hostname>/<prefix>/sub`
+- Age secret key: the `AGE-SECRET-KEY-1…` line from `key.txt`
+
+FlClash sends no custom headers when it fetches a profile, so the
+subscription is the one path under the prefix that needs no Basic auth. It
+reflects the instances that exist when it is fetched: a `register` shows on
+the next fetch. After the last instance of a pool goes away, the pool keeps
+its listeners for fifteen minutes, because a pool that restarts reports
+empty before its instances are back; until then the subscription answers
+`502`, and after that the pool's nodes and group disappear. The gateway
+reads four pool ids through
+the shell — `foxy`, `urn`, `ws`, and `vg` — with one node per instance, named
+as the pool's own `/sub` names it (`foxyvpn-<uid>`, `urn-<uid>`, `ws-<uid>`,
+`vg-<uid>`), and one group per pool. Rayobyte is not read.
+
+### Live check
+
+Run once, in this order, before relying on the gateway. It expects the
+example `idle_timeout` of `900` seconds, so the idle hold in step 7 outlasts
+it.
+
+0. Before anything is published, open one raw WebSocket handshake from the
+   pool host to `127.0.0.1:<relay_port>/<prefix>/vless/<pool>/<uid>` of one
+   instance and confirm it answers `101`. This proves the relay and the
+   listener off the public path.
+1. Publish both Funnel listeners.
+2. Fetch `/<prefix>/sub` twice: both bodies start with
+   `-----BEGIN AGE ENCRYPTED FILE-----`, and the two bodies differ.
+3. After a request that gets a `404`, a wrong-password `401`, a `HEAD`
+   request, and one `register` call, the gateway log holds no prefix, no
+   credential, and no request line; the `register` call shows only its path,
+   without the prefix or the query.
+4. Import the profile into FlClash and confirm it lists the instances.
+5. Send one request through a node and confirm it exits via that instance.
+6. Change the VLESS UUID on one imported node, send one request through it,
+   and confirm it fails and that the instance opened no outbound connection.
+   Then restore the UUID.
+7. Hold one relay stream idle for sixteen minutes, past the `900`-second
+   `idle_timeout`, and confirm it is closed; then run a sustained download
+   and record its throughput. The close shows the idle deadline holds; the
+   download shows whether the passthrough and Funnel's bandwidth limit hold.
+8. Register one instance while a download runs through another — or delete a
+   disposable one if no pool can register at the moment. The download
+   continues.
+9. On any failure from step 0 on, withdraw both Funnel listeners — the two
+   `off` commands above — before reporting the failure. You judge the
+   recorded throughput; a no-go withdraws both as well.
+
+### Rotation
+
+Every rotation is the same: edit the config, restart the gateway
+(`sudo systemctl restart ppc-gateway`), then re-import where listed. A
+restart drops every live proxied connection; clients reconnect.
+After a start, requests wait until the gateway's mihomo is up and the inventory
+is applied — seconds, up to about a minute on a slow disk. A client that holds
+its connection that long gets `200`; one that gives up earlier gets nothing,
+never the `502` of an unapplied inventory.
+
+| Secret | Edit | Then | What it invalidates |
+|---|---|---|---|
+| Path prefix | `prefix` | Re-import the subscription | The imported subscription and every live proxy path; the old public paths answer `404` |
+| Basic credential | `basic_user`, `basic_pass` | Nothing to re-import | Every browser session and every script's stored credential |
+| VLESS UUID | `vless_uuid` | Re-import the subscription | Every live proxied connection: the imported nodes carry the old UUID |
+| age identity | `age_recipient`, from a new `age-keygen` pair | Re-import, with the new secret key in FlClash | Nothing by itself; a leaked age secret key decrypts every subscription ever handed out, so it also forces rotating the prefix and the VLESS UUID |
+
+A leaked path prefix lets a stranger register instances and burn free-tier
+quota; rotating the prefix is the remedy.
+
+### Hosts without systemd
+
+The gateway runs the same way; the unit example is a convenience:
+
+```bash
+PPC_GATEWAY_CONFIG=/etc/ppc-gateway/config.json python3 webui/gateway/main.py
+```
+
+With systemd, `webui/gateway/ppc-gateway.service.example` is the unit: copy
+it to `/etc/systemd/system/ppc-gateway.service`, adjust the checkout path in
+`ExecStart`, then `sudo systemctl daemon-reload` and
+`sudo systemctl enable --now ppc-gateway.service`.
+
+`User=proxy` names a system account of your own: create one, or point it at
+the account the shell runs as; `/etc/ppc-gateway` and the state directory
+must be owned by that account.
+
+[ts-funnel]: https://tailscale.com/docs/features/tailscale-funnel
+[ts-funnel-cli]: https://tailscale.com/docs/reference/tailscale-cli/funnel
+
 ## 🛡 Security & trust model
 
 - The shell is an **unauthenticated reverse proxy**. Its trust boundary is the
@@ -225,6 +442,22 @@ See `shared-mihomo/api/register.service.example` for the systemd unit.
   are **never** committed; `scripts/sanitize_scan.py` enforces this for
   first-party files.
 - Vendored upstream subtrees are byte-identical to their pinned commits.
+- The **public gateway** adds one public surface. It relies on three secrets
+  generated from a CSPRNG — the path UUID prefix, the Basic credential, and
+  the VLESS UUID — plus Funnel's TLS, and on nothing else: no rate limiting,
+  no failed-auth lockout, no bot detection, no WAF. A human-chosen password
+  is outside the threat model. The subscription is age-encrypted to the
+  owner's public key, so a leaked path prefix yields ciphertext; a leaked age
+  secret key decrypts every subscription ever handed out.
+- Availability under a deliberate flood is **not protected**: the gateway's
+  concurrency caps and deadlines bound what each held connection costs and
+  cannot keep the dashboard or the data plane available. A stalled dashboard
+  or refused node connections under such a flood is the accepted risk, not a
+  defect.
+- Once published, the Funnel hostname appears in Certificate Transparency
+  logs and draws bot probes, which all end at the gateway's empty `404`. The
+  tailnet path does not change: the shell on port `8787` and the pool APIs
+  answer as they do without the gateway.
 
 ## 🧩 Layout
 
