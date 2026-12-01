@@ -174,15 +174,16 @@ every path in the table also answers under `/<TOKEN>` (`/status` and
 Register a client and use it:
 
 ```bash
-curl 'http://100.100.100.101:8080/register?uid=laptop'
-# → {"uid":"laptop","port":20000,"proxy":"socks5://100.100.100.101:20000",...}
-curl --socks5-hostname 100.100.100.101:20000 https://api.ipify.org
+curl --user "$PPC_BASIC_USER:$PPC_BASIC_PASS" \
+  'https://<public_host>/<prefix>/p/foxy/register?uid=laptop'
+# → {"uid":"laptop","port":20000,...}
+curl --socks5-hostname <data-plane-host>:20000 https://api.ipify.org
 ```
 
-mihomo (and friends) consume the subscription URL instead:
+mihomo (and friends) consume the gateway's subscription URL:
 
 ```
-http://100.100.100.101:8080/sub?uid=laptop
+https://<public_host>/<prefix>/sub
 ```
 
 DNS must resolve on the exit side (`socks5h` semantics): curl uses

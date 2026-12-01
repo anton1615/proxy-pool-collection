@@ -207,7 +207,10 @@ network blocks out. A pick that had to ignore the cooldown answers with
 `warning: "cooldown_ignored"`, and a rotate that keeps the node answers
 `warning: "unchanged"`; both values can arrive comma-separated.
 
-All responses are JSON; no auth (trust boundary = the network, like the pools).
+All responses are JSON. On the gateway host the API binds loopback only and
+answers under the gateway's `/<prefix>/p/vg/api/<route>` shape with the Basic
+credential; the bare port is not an entry. A host without a gateway keeps
+the network-as-boundary rule, like the pools.
 See `shared-mihomo/api/register.service.example` for the systemd unit.
 
 ## 🌐 Public gateway (Tailscale Funnel)
@@ -282,12 +285,13 @@ Then fill in, beyond the secrets:
 - `shell_url` is the shell the gateway forwards to. It must name an address
   the shell accepts connections on **and** that passes the shell's
   `host_allowlist` — the gateway sends `Host:` with the host of `shell_url`.
-  With the stock `webui/config.json` that is `http://127.0.0.1:8787`. A shell
-  that listens on its tailnet address needs a **second shell instance for the
-  gateway alone**: the same `pools` config, `listen` on `127.0.0.1`, another
-  `port`, and that loopback address in `host_allowlist`; start it with
-  `PPC_CONFIG` pointing at that copy, and point `shell_url` at it. The
-  tailnet shell keeps its own config.
+  One shell serves everything: `listen` on `127.0.0.1`, a `port` of its own,
+  that loopback address in `host_allowlist`, started with `PPC_CONFIG` naming
+  its config; with the stock `webui/config.json` that is
+  `http://127.0.0.1:8787`. Its `pools.<id>.upstream` entries name
+  `127.0.0.1` once each pool API is bound to loopback (`--api-bind-host` /
+  `API_BIND_HOST`); until then they name the pool API's data-plane address.
+  The shell that used to answer on the tailnet retires with that move.
 - The shell's config must carry every pool the gateway reads — `foxy`, `urn`,
   `ws`, and `vg`. A pool the shell does not know makes every `/sub` answer
   `502` until its config does.
@@ -479,9 +483,11 @@ must be owned by that account.
   or refused node connections under such a flood is the accepted risk, not a
   defect.
 - Once published, the Funnel hostname appears in Certificate Transparency
-  logs and draws bot probes, which all end at the gateway's empty `404`. The
-  tailnet path does not change: the shell on port `8787` and the pool APIs
-  answer as they do without the gateway.
+  logs and draws bot probes, which all end at the gateway's empty `404`. After
+  the entry move the shell and the pool APIs bind loopback only: the gateway's
+  prefixed paths with the Basic credential are the one entry, and a tailnet
+  peer that connects to a former port is refused. The SOCKS fronts keep their
+  tailnet address, because registration pipelines dial them directly.
 
 ## 🧩 Layout
 

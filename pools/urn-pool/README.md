@@ -150,7 +150,10 @@ systemctl --user enable --now urn-pool urn-speed urn-hub.timer
 ```
 
 By default the API binds to the machine's Tailscale address (port 8090).
-Override with `--bind-host`.
+Override with `--bind-host`. `--api-bind-host` moves only the API socket —
+set it to `127.0.0.1` on a host that serves the API through the gateway — and
+the relays, the subscription's `server:` host, and the advertised proxy URLs
+keep `--bind-host`.
 
 ## 🖥️ Web UI
 
@@ -204,15 +207,16 @@ every path in the table also answers under `/<TOKEN>` (`/status` and
 Register a client and use it:
 
 ```bash
-curl 'http://<host>:8090/register?uid=laptop'
-# → {"uid":"laptop","port":21000,"proxy":"socks5://<host>:21000",...}
-curl --socks5-hostname <host>:21000 https://api.ipify.org
+curl --user "$PPC_BASIC_USER:$PPC_BASIC_PASS" \
+  'https://<public_host>/<prefix>/p/urn/register?uid=laptop'
+# → {"uid":"laptop","port":21000,...}
+curl --socks5-hostname <data-plane-host>:21000 https://api.ipify.org
 ```
 
-mihomo consumes the subscription URL instead:
+mihomo consumes the gateway's subscription URL:
 
 ```
-http://<host>:8090/sub?uid=laptop
+https://<public_host>/<prefix>/sub
 ```
 
 DNS must resolve on the exit side (`socks5h` semantics): curl uses
