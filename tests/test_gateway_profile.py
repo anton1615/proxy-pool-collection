@@ -108,7 +108,8 @@ class ProfileTest(unittest.TestCase):
         """Build the profile with stderr captured: (parsed profile, log lines)."""
         log = io.StringIO()
         with contextlib.redirect_stderr(log):
-            built = json.loads(profile.build_profile(self.cfg))
+            built = json.loads(profile.build_profile_from(
+                {pool: profile.instances(pool, self.cfg) for pool in profile.POOLS}, self.cfg))
         return built, log.getvalue().splitlines()
 
     def test_foxy_and_urn_adapters_read_instances(self):

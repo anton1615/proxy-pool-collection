@@ -75,7 +75,7 @@ def build_config(target, ports, cfg):
         name = node_name(inst["pool"], inst["uid"])
         proxies.append({"name": name, "type": inst["type"], "server": inst["host"], "port": inst["port"]})
         listeners.append({"name": name, "type": "vless", "listen": LOOPBACK, "port": ports[key],
-                          "users": {VLESS_USER: {"uuid": cfg["vless_uuid"]}},
+                          "users": [{"username": VLESS_USER, "uuid": cfg["vless_uuid"]}],
                           "ws-path": node_path(inst["pool"], inst["uid"], cfg),
                           "allow-insecure": True, "proxy": name})
     return {"external-controller": "%s:%d" % (LOOPBACK, cfg["controller_port"]),
@@ -329,7 +329,11 @@ class Mihomo:
             self._wake.clear()
             if self._stop.is_set():
                 return
-            self.reconcile()
+            try:
+                self.reconcile()
+            except Exception as exc:
+                # The type alone: a message could carry anything. The thread outlives one bad run.
+                log_note("reconcile_error_" + type(exc).__name__)
             self._stop.wait(DEAD_INTERVAL)
             # A report that came in during the run and the pause is answered by that run.
             self._wake.clear()

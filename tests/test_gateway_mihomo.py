@@ -73,8 +73,8 @@ def make_config(**overrides):
         "state_dir": os.path.join(tempfile.gettempdir(), "ppc-mihomo-test-state"),
         "mihomo_bin": "",
         "controller_port": 0,
-        "listener_port_base": 0,
-        "listener_port_max": 0,
+        "listener_port_base": 10000,
+        "listener_port_max": 10100,
         "http_max_connections": 32,
         "relay_max_connections": 64,
         "header_timeout": 5,
@@ -346,7 +346,7 @@ class ReconcileTest(unittest.TestCase):
             self.assertEqual((proxies[name]["type"], proxies[name]["server"], proxies[name]["port"]),
                              (inst["type"], inst["host"], inst["port"]))
             self.assertEqual(listener["ws-path"], profile.node_path(inst["pool"], inst["uid"], self.cfg))
-            self.assertEqual(list(listener["users"].values()), [{"uuid": VLESS_UUID}])
+            self.assertEqual(listener["users"], [{"username": "owner", "uuid": VLESS_UUID}])
         self.assertEqual(config["external-controller"], "127.0.0.1:%d" % self.cfg["controller_port"])
         self.assertEqual(config["rules"], ["MATCH,DIRECT"])
 
@@ -450,6 +450,24 @@ class ReconcileTest(unittest.TestCase):
         CTRL.put_status = 204
         self.assertTrue(self.mgr.reconcile())
         self.assertEqual(sorted(self.mgr.listeners), ["foxy/a", "foxy/b"])
+
+    def test_refused_reload_forces_the_next_reconcile_to_reload(self):
+        answer("foxy", "a")
+        self.release_ports()
+        self.assertTrue(self.mgr.reconcile())
+        answer("foxy", "a", "b")
+        CTRL.put_status = 500
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            self.assertFalse(self.mgr.reconcile())
+        self.assertRegex(log.getvalue(), skip_line(None, None, "controller_reload_failed"))
+        # Back on the inventory that was last verified: it is reloaded, not trusted.
+        answer("foxy", "a")
+        CTRL.put_status = 204
+        refused = len(CTRL.reloads)
+        self.assertTrue(self.mgr.reconcile())
+        # The refused attempt counts as a PUT: one more means the verified inventory was reloaded.
+        self.assertEqual(len(CTRL.reloads), refused + 1)
 
     def test_same_inventory_fetches_no_reload_and_concurrent_fetches_one(self):
         answer("foxy", "a")
@@ -704,6 +722,36 @@ class ChildTest(unittest.TestCase):
         with open(log_path, encoding="utf-8") as fh:
             # The restarted child was asked for /version and then reloaded, although nothing changed.
             self.assertRegex(fh.read(), r"GET /version\nPUT /configs\n\Z")
+
+    def test_reconcile_thread_survives_a_status_no_adapter_reads(self):
+        cfg = self.child_config()
+        # What the thread asked of the child is in the child's own log: the controller it
+        # talks to is the child's, not the stub the other tests read.
+        asked = os.path.join(self.tmp.name, "child.log")
+
+        def asked_reload():
+            try:
+                with open(asked, encoding="utf-8") as fh:
+                    return "PUT /configs" in fh.read()
+            except FileNotFoundError:
+                return False
+
+        mgr = mihomo.Mihomo(cfg)
+        self.addCleanup(mgr.close)
+        log = io.StringIO()
+        with mock.patch.dict(os.environ, {"STUB_CHILD_LOG": asked}), \
+                mock.patch.object(mihomo, "DEAD_INTERVAL", 0.05), contextlib.redirect_stderr(log):
+            mgr.start()
+            answer("foxy")
+            Shell.bodies[profile.POOLS["foxy"].status] = []
+            mgr.report_dead()
+            wait_until(lambda: "reconcile_error_AttributeError" in log.getvalue())
+            self.assertTrue(mgr._thread.is_alive())
+            # A report that lands in the pause after a run counts as that run's: let the pause end first.
+            time.sleep(0.2)
+            answer("foxy")
+            mgr.report_dead()
+            wait_until(asked_reload)
 
 
 class EntryPointTest(unittest.TestCase):

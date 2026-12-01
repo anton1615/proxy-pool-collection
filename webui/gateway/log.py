@@ -3,8 +3,13 @@
 A leaf module, so each gateway component logs the same way without
 importing the server. A line never carries the prefix, a query, or a credential.
 """
+import re
 import sys
 from datetime import datetime, timezone
+
+# A method token the log repeats: plain uppercase letters, so an unknown client
+# cannot stretch a line or put control bytes into it; anything else is logged as -.
+_METHOD = re.compile(r"[A-Z]{1,16}")
 
 
 def _stamp():
@@ -19,7 +24,8 @@ def log_event(event, method, route, status, duration, path="", pool=None, uid=No
     and a relay line the pool and uid; the other routes carry neither.
     """
     line = "%s event=%s method=%s route=%s status=%s dur=%.3f" % (
-        _stamp(), event, method or "-", route, status, duration)
+        _stamp(), event, method if isinstance(method, str) and _METHOD.fullmatch(method) else "-",
+        route, status, duration)
     if route == "proxy":
         line += " path=" + path
     elif route == "relay":

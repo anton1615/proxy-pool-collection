@@ -326,8 +326,12 @@ yields ciphertext only. In FlClash, add a profile of type **URL**:
 
 FlClash sends no custom headers when it fetches a profile, so the
 subscription is the one path under the prefix that needs no Basic auth. It
-reflects the instances that exist when it is fetched: a `register` or a
-`delete` shows on the next update. The gateway reads four pool ids through
+reflects the instances that exist when it is fetched: a `register` shows on
+the next fetch. After the last instance of a pool goes away, the pool keeps
+its listeners for fifteen minutes, because a pool that restarts reports
+empty before its instances are back; until then the subscription answers
+`502`, and after that the pool's nodes and group disappear. The gateway
+reads four pool ids through
 the shell — `foxy`, `urn`, `ws`, and `vg` — with one node per instance, named
 as the pool's own `/sub` names it (`foxyvpn-<uid>`, `urn-<uid>`, `ws-<uid>`,
 `vg-<uid>`), and one group per pool. Rayobyte is not read.

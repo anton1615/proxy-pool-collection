@@ -56,9 +56,10 @@ def _path_segments(target):
     """The path segments of an origin-form target, or None when the target is
     not one: not ASCII, not a single leading slash, percent-encoded, or with an
     empty, "." or ".." segment. The query is not looked at."""
-    if not target.startswith(b"/") or not target.isascii() or b"%" in target:
+    path = target.partition(b"?")[0]
+    if not path.startswith(b"/") or not path.isascii() or b"%" in path:
         return None
-    segments = target.partition(b"?")[0][1:].split(b"/")
+    segments = path[1:].split(b"/")
     if any(seg in (b"", b".", b"..") for seg in segments):
         return None
     return segments

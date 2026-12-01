@@ -49,8 +49,8 @@ def make_config(**overrides):
         "state_dir": os.path.join(tempfile.gettempdir(), "ppc-gateway-test-state"),
         "mihomo_bin": "",
         "controller_port": 0,
-        "listener_port_base": 0,
-        "listener_port_max": 0,
+        "listener_port_base": 10000,
+        "listener_port_max": 10100,
         "http_max_connections": 32,
         "relay_max_connections": 64,
         "header_timeout": 5,
@@ -233,6 +233,7 @@ class RelayTest(unittest.TestCase):
     def test_query_and_bytes_after_the_head_reach_the_listener_byte_identical(self):
         r = self.start()
         cases = {"query": upgrade(r.cfg, query="?ed=2048"),
+                 "percent in the query": upgrade(r.cfg, query="?a=%2F"),
                  "bytes after the head": upgrade(r.cfg, after=bytes(range(64)) + b"early data")}
         for label, head in cases.items():
             with self.subTest(label):
@@ -244,6 +245,17 @@ class RelayTest(unittest.TestCase):
                 self.assertEqual(recv_exact(sock, len(after)), after)
                 sock.close()
                 self.assertEqual(self.heads("foxy/alpha")[-1:], [head.partition(b"\r\n\r\n")[0] + b"\r\n\r\n"])
+
+    def test_handshake_whose_terminator_arrives_in_a_second_read_is_relayed(self):
+        r = self.start()
+        head = upgrade(r.cfg)
+        sock = connect(r.port)
+        self.addCleanup(sock.close)
+        sock.sendall(head[:-2])
+        time.sleep(0.2)
+        sock.sendall(head[-2:])
+        self.assertEqual(recv_exact(sock, len(SWITCHING)), SWITCHING)
+        self.assertEqual(self.heads("foxy/alpha"), [head])
 
     def test_unserved_request_gets_the_same_404_and_no_listener_is_reached(self):
         r = self.start()

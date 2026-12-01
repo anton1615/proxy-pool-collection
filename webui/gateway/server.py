@@ -134,8 +134,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _dispatch(self):
         # The stdlib collapses a leading // in self.path before any handler
-        # runs, so the target comes from the raw request line.
-        raw = self.raw_requestline.split()[1].decode("iso-8859-1")
+        # runs, so the target comes from the raw request line, split the way
+        # the stdlib split it: decoded first, then on str whitespace.
+        raw = self.raw_requestline.decode("iso-8859-1").split()[1]
         target = split_target(raw)
         if target is None or not hmac.compare_digest(target[0].encode("ascii"), self.server.prefix):
             return self._send(404)
@@ -253,6 +254,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Date", self.date_time_string())
         for name, value in SAFE_HEADERS:
             self.send_header(name, value)
+
+    def send_error(self, code, message=None, explain=None):
+        # The stdlib's message repeats the request line or its method token in the status line.
+        super().send_error(code, None, explain)
 
     def log_request(self, code, size=None, requestline=None):
         log_event(self._event, self.command, self._route, code,

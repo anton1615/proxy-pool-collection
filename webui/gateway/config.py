@@ -54,6 +54,9 @@ def validate(cfg):
     for key in INT_KEYS:
         if not isinstance(cfg[key], int) or isinstance(cfg[key], bool):
             raise ConfigError("%s must be an integer" % key)
+    if cfg["listener_port_base"] <= cfg["controller_port"] <= cfg["listener_port_max"]:
+        # A listener on the controller's port cannot bind, yet the controller answers its proof.
+        raise ConfigError("controller_port must lie outside the listener port range")
     return cfg
 
 

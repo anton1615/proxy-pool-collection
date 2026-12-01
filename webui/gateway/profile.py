@@ -121,11 +121,3 @@ def build_profile_from(found, cfg):
                    "proxies": [group["name"] for group in groups]})
     return json.dumps({"proxies": nodes, "proxy-groups": groups,
                        "rules": ["MATCH,%s" % PROXY_GROUP]}, indent=2)
-
-
-def build_profile(cfg):
-    """The subscription as JSON text, built from the instances alive now.
-
-    What the shell read raises propagates.
-    """
-    return build_profile_from({pool: instances(pool, cfg) for pool in POOLS}, cfg)

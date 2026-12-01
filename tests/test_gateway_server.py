@@ -435,6 +435,28 @@ class GatewayTest(unittest.TestCase):
             server.Handler._under_prefix = original
         self.assertEqual(seen, [("GET", "p/urn/rotate", "uid=a%2Fb&c=%E4%B8%AD")])
 
+    def test_request_line_the_stdlib_splits_on_a_nbsp_still_gets_404(self):
+        # str.split treats \xa0 as a separator and bytes.split does not: the gate answers anyway.
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            answer = raw_request(self.gw.port, b"GET\xa0/\xa0HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        self.assertTrue(answer.startswith(b"HTTP/1.1 404 "), answer[:40])
+        self.assertTrue(answer.endswith(b"\r\n\r\n"))
+        self.assertRegex(log.getvalue(), r"method=GET route=rejected status=404 dur=\d+\.\d{3}\n\Z")
+        self.assertEqual(EchoHandler.seen, [])
+
+    def test_unknown_method_token_reaches_neither_log_nor_status_line(self):
+        for label, token in [("flood", b"A" * 60000), ("control byte", b"GET\x01")]:
+            with self.subTest(label):
+                log = io.StringIO()
+                with contextlib.redirect_stderr(log):
+                    answer = raw_request(self.gw.port, token + b" / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                self.assertTrue(answer.startswith(b"HTTP/1.1 501 "), answer[:40])
+                self.assertLess(len(answer), 400)
+                self.assertNotIn(token[:16], answer)
+                self.assertRegex(log.getvalue(), r"\Appc gateway \S+Z event=request method=- route=rejected status=501 "
+                                   r"dur=\d+\.\d{3}\n\Z")
+
     def test_directory_form_passes_the_gate(self):
         seen = []
         original = server.Handler._under_prefix
@@ -680,6 +702,7 @@ class GatewayTest(unittest.TestCase):
             "empty basic_pass": dict(make_config(), basic_pass=""),
             "missing key": {k: v for k, v in make_config().items() if k != "relay_port"},
             "non-integer port": dict(make_config(), relay_port="8080"),
+            "controller inside the listener range": dict(make_config(), controller_port=40000),
             "not an age1 recipient": dict(make_config(), age_recipient="age1" + "Q" * 58),
         }
         for label, cfg in cases.items():
