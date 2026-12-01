@@ -710,6 +710,25 @@ class ChildTest(unittest.TestCase):
         self.assertRegex(log.getvalue(), r"event=listener_unbound pool='foxy' uid='a'")
         self.assertNotIn("controller_reload_failed", log.getvalue())
 
+    def test_respawned_child_is_awaited_again(self):
+        cfg = self.child_config()
+        answer("foxy", "a")
+        with mock.patch.object(mihomo, "READY_TIMEOUT", 0.1), \
+                mock.patch.object(mihomo, "RELOAD_TIMEOUT", 0.3):
+            mgr = mihomo.Mihomo(cfg)
+            self.addCleanup(mgr.close)
+            mgr.start()
+            mgr.proc.kill()
+            mgr.proc.wait()
+            # The respawn answers /version long after the deadline: the earlier child's answer counts for nothing.
+            with mock.patch.dict(os.environ, {"STUB_CHILD_DELAY": "30"}):
+                log = io.StringIO()
+                with contextlib.redirect_stderr(log):
+                    self.assertFalse(mgr.reconcile())
+                    self.assertFalse(mgr.reconcile())
+            self.assertEqual(log.getvalue().count("event=child_not_ready"), 2)
+            self.assertNotIn("controller_reload_failed", log.getvalue())
+
     def test_close_ends_the_child_while_a_reconcile_holds_the_lock(self):
         cfg = self.child_config()
         mgr = mihomo.Mihomo(cfg)
@@ -721,7 +740,8 @@ class ChildTest(unittest.TestCase):
         def hold():
             with mgr._lock:
                 held.set()
-                release.wait(5)
+                # Longer than wait_until's deadline: only close ending the child first lets the test pass.
+                release.wait(30)
 
         holder = threading.Thread(target=hold, daemon=True)
         holder.start()

@@ -297,6 +297,8 @@ class Mihomo:
         if self._config is None:
             self._write_config(build_config({}, {}, self.cfg))
         self._unproven = True
+        # A respawned child has answered nothing yet, whatever the child it replaces had answered.
+        self._ready = False
         try:
             self.proc = subprocess.Popen([self.cfg["mihomo_bin"], "-f", self.config_path])
         except OSError:
