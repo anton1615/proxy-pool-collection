@@ -710,6 +710,32 @@ class ChildTest(unittest.TestCase):
         self.assertRegex(log.getvalue(), r"event=listener_unbound pool='foxy' uid='a'")
         self.assertNotIn("controller_reload_failed", log.getvalue())
 
+    def test_close_ends_the_child_while_a_reconcile_holds_the_lock(self):
+        cfg = self.child_config()
+        mgr = mihomo.Mihomo(cfg)
+        self.addCleanup(mgr.close)
+        mgr.start()
+        child = mgr.proc
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with mgr._lock:
+                held.set()
+                release.wait(5)
+
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        self.assertTrue(held.wait(5))
+        closer = threading.Thread(target=mgr.close, daemon=True)
+        closer.start()
+        # The child ends while the lock is still held: a long reconcile cannot hold up the exit.
+        wait_until(lambda: child.poll() is not None)
+        self.assertFalse(release.is_set())
+        release.set()
+        closer.join(5)
+        self.assertFalse(closer.is_alive())
+        self.assertFalse(os.path.exists(os.path.join(cfg["state_dir"], mihomo.PID_NAME)))
+
     def test_missing_binary_is_logged_and_nothing_is_started(self):
         cfg = self.child_config(mihomo_bin=os.path.join(self.tmp.name, "no-such-mihomo"))
         mgr = mihomo.Mihomo(cfg)

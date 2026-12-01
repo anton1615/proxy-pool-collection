@@ -188,17 +188,26 @@ class Mihomo:
         """Stop the reconcile thread and terminate the child."""
         self._stop.set()
         self._wake.set()
+        # The child ends before the lock is taken: a reconcile holding the lock would
+        # hold this exit past the service manager's stop timeout, and a gateway killed
+        # then leaves its child on the ports.
+        self._end(self.proc)
         with self._lock:
-            if self.proc is not None:
-                self.proc.terminate()
-                try:
-                    self.proc.wait(timeout=EXIT_TIMEOUT)
-                except subprocess.TimeoutExpired:
-                    self.proc.kill()
-                    self.proc.wait()
+            self._end(self.proc)
             _unlink(self.pid_path)
         if self._thread is not None:
             self._thread.join(EXIT_TIMEOUT)
+
+    def _end(self, proc):
+        """SIGTERM the child, SIGKILL it after EXIT_TIMEOUT; one that already ended is left alone."""
+        if proc is None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=EXIT_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
     def report_dead(self):
         """The relay calls this when a listener connection is refused."""
@@ -317,10 +326,11 @@ class Mihomo:
             return status == 204
         deadline = monotonic() + RELOAD_TIMEOUT
         while _status(port, "GET", "/version", timeout=1) is None:
-            if monotonic() >= deadline:
+            if self._stop.is_set() or monotonic() >= deadline:
                 return False
             sleep(0.05)
-        return _status(port, "PUT", "/configs", payload, timeout=RELOAD_TIMEOUT) == 204
+        return not self._stop.is_set() and \
+            _status(port, "PUT", "/configs", payload, timeout=RELOAD_TIMEOUT) == 204
 
     def _reap_stale(self):
         """Signal the pid an earlier run left only when it runs the configured binary:
