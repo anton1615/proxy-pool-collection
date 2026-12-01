@@ -96,7 +96,7 @@ def _cooldown_filter(uid, names):
     if not entries:
         return names
     targets = {e["target"] for e in entries}
-    ips = {e["ip"] for e in entries if e.get("ip")}
+    target_ips = set()
     blocks = []
     for e in entries:
         if e.get("ip") and e.get("prefix"):
@@ -104,12 +104,16 @@ def _cooldown_filter(uid, names):
                 blocks.append(ipaddress.ip_network("%s/%d" % (e["ip"], e["prefix"]), strict=False))
             except ValueError:
                 pass
+        try:
+            target_ips.add(str(ipaddress.ip_address(e["target"])))
+        except ValueError:
+            pass
     out = []
     for n in names:
         if n in targets:
             continue
         ip = _exit_ip(n)
-        if ip and ip in ips:
+        if ip and ip in target_ips:
             continue
         if ip and any(ipaddress.ip_address(ip) in b for b in blocks):
             continue
