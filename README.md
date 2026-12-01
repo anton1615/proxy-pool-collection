@@ -311,6 +311,27 @@ Then fill in, beyond the secrets:
   instance of all pools: the example range holds 100, and a host with more
   instances needs a wider one.
 
+### Cutover: one entry
+
+The order keeps every caller working while the entries move:
+
+1. Move the callers first — the rotate unit and any script that curls a pool
+   API — to the gateway's prefixed URL with the Basic credential.
+2. Point the loopback shell's `pools.<id>.upstream` at `127.0.0.1` for one
+   pool, set that pool's API bind to loopback, restart the pool, and confirm
+   `/<prefix>/p/<pool>/status` answers through the gateway before the next
+   pool. The binds: urn `--api-bind-host 127.0.0.1`, the foxyvpn wrapper
+   `--api-bind-host 127.0.0.1`, windscribe `API_BIND_HOST=127.0.0.1`, and the
+   vpngate API's `SHARED_MIHOMO_REG_BIND=127.0.0.1` (its default).
+3. Restart urn last and outside a registration round: its restart restores
+   every instance and interrupts its fronts meanwhile.
+4. Confirm the former ports refuse — `nc -z <host> 8080` and the like — then
+   retire the tailnet shell. The SOCKS fronts stay on their tailnet address.
+
+Rollback: rebind the pool's API to its old address first (drop the flag and
+restart), then start or reconfigure the old reader; a reader that still points
+at the gateway works throughout the move.
+
 ### Publish with Tailscale Funnel
 
 Funnel needs MagicDNS, HTTPS certificates, and the Funnel node attribute on

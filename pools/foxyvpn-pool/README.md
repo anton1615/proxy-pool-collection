@@ -186,6 +186,9 @@ mihomo (and friends) consume the gateway's subscription URL:
 https://<public_host>/<prefix>/sub
 ```
 
+Add `--api-bind-host 127.0.0.1` on a host that serves the API through the
+gateway; the fronts and the advertised proxy URLs keep `--bind-host`.
+
 DNS must resolve on the exit side (`socks5h` semantics): curl uses
 `--socks5-hostname`, Firefox sets `network.proxy.socks_remote_dns=true`,
 mihomo nodes are plain `socks5` type.
