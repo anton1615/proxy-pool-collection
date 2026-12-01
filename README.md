@@ -237,8 +237,9 @@ The VPNGate document takes `n`, `cc`, `proto`, `sort`, `min`, `maxping`,
 `usable`, `clean`, `maxrisk`, and `name` with the Worker's names and defaults;
 `n` is bounded from 1 to 1000. It is built from `vpngate_nodes` (the hub's
 node file) and `vpngate_ovpn_template` (this repository's `ovpn-template.json`)
-unless the config overrides them. Sealing runs once per request at roughly
-1 MB per second, so a large `n` costs about a second. A filter that matches
+unless the config overrides them. Sealing is pure-Python and runs once per
+request: `n=1000` measured 4-9 s of CPU and several MB per request, so a small
+`n` is cheap and the top of the range is not. A filter that matches
 nothing answers an empty `502`; missing or empty publish files answer an
 empty `503`.
 
@@ -278,6 +279,10 @@ gateway runs as:
 sudo install -d -m 0700 -o proxy /etc/ppc-gateway /var/lib/ppc-gateway/state
 sudo install -m 0600 -o proxy webui/gateway/config.example.json /etc/ppc-gateway/config.json
 sudoedit /etc/ppc-gateway/config.json
+# Only when a first-party unit calls the gateway (the rotate example does):
+# PPC_GATEWAY_URL, PPC_BASIC_USER and PPC_BASIC_PASS, readable by its unit.
+sudo install -m 0600 -o proxy /dev/null /etc/ppc-gateway/client.env
+sudoedit /etc/ppc-gateway/client.env
 ```
 
 Then fill in, beyond the secrets:

@@ -2,6 +2,9 @@
 # Reads the gateway URL and its Basic credential from the environment file.
 # PPC_GATEWAY_URL is https://<public_host>/<prefix>; the pool path shapes are
 # /p/<pool>/<route> (vpngate: /p/vg/api/<route>).
+# client.env holds PPC_BASIC_USER and PPC_BASIC_PASS; install it 0600 so the
+# password never sits in a world-readable file, and curl reads it from stdin
+# (curl -K -) so it never appears in the process argv.
 #
 # windscribe-rotate.service
 [Unit]
@@ -11,4 +14,4 @@ After=network-online.target
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/ppc-gateway/client.env
-ExecStart=/bin/sh -c 'exec /usr/bin/curl -fsS --max-time 120 --user "$PPC_BASIC_USER:$PPC_BASIC_PASS" "$PPC_GATEWAY_URL/p/ws/rotate?uid=rotate"'
+ExecStart=/bin/sh -c 'printf "user = \"%s:%s\"\n" "$PPC_BASIC_USER" "$PPC_BASIC_PASS" | exec /usr/bin/curl -fsS --max-time 120 -K - "$PPC_GATEWAY_URL/p/ws/rotate?uid=rotate"'
