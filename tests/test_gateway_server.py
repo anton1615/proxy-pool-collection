@@ -34,7 +34,7 @@ SAFE_HEADERS = {"Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nos
                 "Cache-Control": "no-store"}
 EVENT_LINE = re.compile(
     r"^ppc gateway \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z event=\S+ method=\S+ "
-    r"route=(?:sub|proxy|relay|rejected) status=\d+ dur=\d+\.\d{3}(?: path=\S+)?$")
+    r"route=(?:sub|vpngate|proxy|relay|rejected) status=\d+ dur=\d+\.\d{3}(?: path=\S+)?$")
 
 
 with open(os.path.join(REPO, "webui", "index.html"), "rb") as fh:
@@ -1070,6 +1070,96 @@ class SubscriptionTest(unittest.TestCase):
         # What the reconcile raises is named by its type alone.
         with mock.patch.object(self.mgr, "reconcile", side_effect=RuntimeError(PASSWORD)):
             self.assert_refused("reconcile_error_RuntimeError")
+
+
+class VPNGateRouteTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.pinned, _ = age_testkit.known_answer()
+        cls.identity = ageenc.bech32_decode(cls.pinned["identity"])[1]
+        cls.tmp = tempfile.TemporaryDirectory(prefix="ppc-gateway-vpngate-")
+        cls.nodes = os.path.join(cls.tmp.name, "hub-nodes.json")
+        cls.tpl = os.path.join(cls.tmp.name, "tpl.json")
+        with open(cls.nodes, "w", encoding="utf-8") as fh:
+            json.dump({"nodes": [
+                {"ip": "1.1.1.1", "p": 443, "k": "u", "cc": "JP",
+                 "r": 10, "sc": 90, "pi": 5, "sp": 30.0},
+                {"ip": "2.2.2.2", "p": 1194, "k": "t", "cc": "US",
+                 "r": 20, "sc": 80, "pi": 9, "sp": 10.0},
+            ]}, fh)
+        with open(cls.tpl, "w", encoding="utf-8") as fh:
+            json.dump({"cipher": "AES-128-CBC", "auth": "SHA1", "mtu": 1100,
+                       "ping": 10, "ca": "CA_PEM", "cert": "CERT_PEM",
+                       "key": "KEY_PEM"}, fh)
+        cls.echo = start_echo()
+        cls.gw = Gateway(make_config(
+            shell_url="http://127.0.0.1:%d" % cls.echo.server_address[1],
+            age_recipient=cls.pinned["recipient"],
+            vpngate_nodes=cls.nodes, vpngate_ovpn_template=cls.tpl))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.gw.close()
+        cls.echo.shutdown()
+        cls.echo.server_close()
+        cls.tmp.cleanup()
+
+    def url(self, rest):
+        return "/" + PREFIX + rest
+
+    def decrypt(self, body):
+        return age_testkit.decrypt(body, self.identity).decode("utf-8")
+
+    def test_document_without_credential(self):
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            status, headers, body = request(self.gw.port, "GET",
+                                            self.url("/vpngate?cc=JP&n=5"))
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "text/yaml; charset=utf-8")
+        self.assertNotIn("WWW-Authenticate", headers)
+        text = self.decrypt(body)
+        self.assertIn("proxy-groups:", text)
+        self.assertIn("VG-JP-1.1.1.1", text)
+        self.assertNotIn("VG-US-2.2.2.2", text)
+        lines = log.getvalue().splitlines()
+        self.assertEqual(len(lines), 1, log.getvalue())
+        self.assertRegex(lines[0], r"event=request method=GET route=vpngate status=200 ")
+        for secret in (PREFIX, "cc=JP", "n=5", PASSWORD, "Authorization"):
+            self.assertNotIn(secret, log.getvalue())
+
+    def test_empty_filter_is_502(self):
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            status, headers, body = request(self.gw.port, "GET",
+                                            self.url("/vpngate?cc=ZZ"))
+        self.assertEqual((status, body), (502, b""))
+        self.assertNotIn("WWW-Authenticate", headers)
+        self.assertRegex(log.getvalue(),
+                         r"event=empty_filter method=GET route=vpngate status=502 ")
+
+    def test_missing_publish_file_is_503(self):
+        gw = Gateway(make_config(
+            shell_url="http://127.0.0.1:%d" % self.echo.server_address[1],
+            age_recipient=self.pinned["recipient"],
+            vpngate_nodes="/nonexistent/hub-nodes.json",
+            vpngate_ovpn_template=self.tpl))
+        self.addCleanup(gw.close)
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            status, headers, body = request(gw.port, "GET", self.url("/vpngate"))
+        self.assertEqual((status, body), (503, b""))
+        self.assertNotIn("WWW-Authenticate", headers)
+        self.assertRegex(log.getvalue(),
+                         r"event=publish_unavailable method=GET route=vpngate status=503 ")
+
+    def test_only_the_exact_path_is_credential_free(self):
+        for target, method in (("/vpngate/", "GET"), ("/vpngate/x", "GET"),
+                               ("/vpngate", "POST")):
+            with self.subTest(target=target, method=method):
+                status, headers, _ = request(self.gw.port, method, self.url(target))
+                self.assertEqual(status, 401)
+                self.assertIn("WWW-Authenticate", headers)
 
 
 if __name__ == "__main__":
