@@ -2062,6 +2062,11 @@ def detect_bind_host() -> str | None:
     return None
 
 
+def api_bind_host(args: argparse.Namespace) -> str:
+    """The API socket's address; the relays and their URLs keep --bind-host."""
+    return args.api_bind_host or args.bind_host
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="foxyvpn pool wrapper")
     ap.add_argument("--pool", default=DEFAULT_POOL)
@@ -2075,6 +2080,9 @@ def main(argv: list[str] | None = None) -> int:
                          "(default: this host's Tailscale address)")
     ap.add_argument("--bind-wait", type=float, default=90.0,
                     help="seconds to wait for the Tailscale address to appear")
+    ap.add_argument("--api-bind-host", default=None,
+                    help="address the API listens on (default: --bind-host; "
+                         "the relays and advertised URLs keep --bind-host)")
     ap.add_argument("--api-port", type=int, default=8080)
     ap.add_argument("--poll-interval", type=float, default=600.0,
                     help="seconds between quota polls")
@@ -2118,12 +2126,13 @@ def main(argv: list[str] | None = None) -> int:
     asyncio.set_event_loop(loop)
 
     Handler.wrapper = wrapper
-    server = ThreadingHTTPServer((args.bind_host, args.api_port), Handler)
+    http_host = api_bind_host(args)
+    server = ThreadingHTTPServer((http_host, args.api_port), Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    log(f"api on http://{args.bind_host}:{args.api_port}")
+    log(f"api on http://{http_host}:{args.api_port}")
     if args.ui_token:
-        log(f"web ui on http://{args.bind_host}:{args.api_port}/{args.ui_token}/")
+        log(f"web ui on http://{http_host}:{args.api_port}/{args.ui_token}/")
     else:
         log("web ui disabled (no --ui-token)")
 

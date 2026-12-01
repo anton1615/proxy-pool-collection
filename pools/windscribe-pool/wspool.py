@@ -70,6 +70,7 @@ def default_bind_host():
     return "127.0.0.1"
 
 BIND_HOST = os.environ.get("BIND_HOST") or default_bind_host()
+API_BIND_HOST = os.environ.get("API_BIND_HOST") or BIND_HOST   # API socket only; fronts keep BIND_HOST
 PUBLIC_HOST = os.environ.get("PUBLIC_HOST", "")
 API = "https://api.windscribe.com"
 WS_PORT = int(os.environ.get("WS_PORT", 443))
@@ -1260,7 +1261,7 @@ def main():
     os.makedirs(INBOX, exist_ok=True)
     ingest_inbox()
     roll_month()
-    log(f"API on {BIND_HOST}:{API_PORT} front {FRONT_BASE}+ inner {INNER_BASE}+ "
+    log(f"API on {API_BIND_HOST}:{API_PORT} front {FRONT_BASE}+ inner {INNER_BASE}+ "
         f"public {PUBLIC_HOST} accounts={len(load_accounts())} free_nodes={len(free_nodes())}")
     for uid, meta in list(STATE["nodes"].items()):
         try:
@@ -1270,7 +1271,7 @@ def main():
         except Exception as exc:  # noqa: BLE001
             log(f"restore {uid} failed: {exc}")
     threading.Thread(target=supervise, daemon=True).start()
-    ThreadingHTTPServer((BIND_HOST, API_PORT), Handler).serve_forever()
+    ThreadingHTTPServer((API_BIND_HOST, API_PORT), Handler).serve_forever()
 
 
 if __name__ == "__main__":
