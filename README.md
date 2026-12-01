@@ -383,10 +383,10 @@ it.
 Every rotation is the same: edit the config, restart the gateway
 (`sudo systemctl restart ppc-gateway`), then re-import where listed. A
 restart drops every live proxied connection; clients reconnect.
-After a start, the gateway accepts requests only once its mihomo is up and the
-inventory is applied: seconds, up to about a minute on a slow disk. Until
-then the connection is refused; a client that retries gets `200`, never the
-`502` of an unapplied inventory.
+After a start, requests wait until the gateway's mihomo is up and the inventory
+is applied — seconds, up to about a minute on a slow disk. A client that holds
+its connection that long gets `200`; one that gives up earlier gets nothing,
+never the `502` of an unapplied inventory.
 
 | Secret | Edit | Then | What it invalidates |
 |---|---|---|---|

@@ -18,6 +18,7 @@ import http.client
 import io
 import re
 import socket
+import sys
 import threading
 import time
 import urllib.parse
@@ -25,7 +26,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import ageenc, profile
-from .log import log_event
+from .log import log_event, log_note
 from .profile import LOOPBACK
 # Inside this package `server` names the shell, webui/server.py, whose allowlists the gateway forwards.
 import server as shell
@@ -306,3 +307,11 @@ class GatewayServer(ThreadingHTTPServer):
         finally:
             with self._lock:
                 self.live -= 1
+
+    def handle_error(self, request, client_address):
+        """A client that left before its answer is one line, not a traceback: the
+        public port gets scanners that hang up, and a subscription client can give up."""
+        if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
+            log_note("client_left")
+            return
+        super().handle_error(request, client_address)

@@ -367,6 +367,15 @@ class GatewayTest(unittest.TestCase):
                 self.assertNotIn("WWW-Authenticate", headers)
         self.assertEqual(EchoHandler.seen, [])
 
+    def test_client_that_left_is_one_log_line(self):
+        log = io.StringIO()
+        # The answer finds the client gone, as it does for a scanner that hangs up.
+        with mock.patch.object(server.Handler, "do_GET", side_effect=BrokenPipeError), \
+                contextlib.redirect_stderr(log):
+            self.assertEqual(raw_request(self.gw.port, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"), b"")
+        self.assertRegex(log.getvalue(),
+                         r"\Appc gateway \S+Z event=client_left pool=None uid=None\n\Z")
+
     def test_gate_rejects_non_canonical_targets(self):
         p = PREFIX
         for target in ["/" + p.upper(), "/%61" + p[1:], "/" + p + "//p/urn/status",
