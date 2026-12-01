@@ -729,8 +729,21 @@ class GatewayTest(unittest.TestCase):
         with open(os.path.join(GATEWAY_DIR, "config.example.json"), encoding="utf-8") as fh:
             example = json.load(fh)
         self.assertEqual(list(example)[0], "_about")
-        self.assertEqual(set(example), set(config.KEYS) | {"_about"})
+        self.assertEqual(set(example),
+                         set(config.KEYS) | set(config.OPTIONAL_KEYS) | {"_about"})
         self.assertEqual(example["idle_timeout"], 900)
+
+    def test_optional_gateway_keys_default(self):
+        cfg = make_config()
+        for key in config.OPTIONAL_KEYS:
+            del cfg[key]
+        cfg = config.validate(cfg)
+        self.assertEqual(cfg["vpngate_nodes"],
+                         "/var/lib/vpngate-hub/publish/hub-nodes.json")
+        self.assertEqual(cfg["vpngate_ovpn_template"],
+                         "shared-mihomo/mihomo/ovpn-template.json")
+        cfg = make_config(vpngate_nodes="some/relative.json")
+        self.assertEqual(cfg["vpngate_nodes"], "some/relative.json")
 
     def test_gateway_modules_import_stdlib_only(self):
         for name in sorted(os.listdir(GATEWAY_DIR)):
