@@ -195,7 +195,8 @@ every path in the table also answers under `/<TOKEN>` (`/status` and
 | `GET /sub[?uid=<name>]` | 🧾 mihomo YAML with that node (or every node) |
 | `GET /country?uid=<name>&country=<Country>` | 🔁 Move the client to another country, invisibly |
 | `GET /country?uid=<name>&provider=<uuid>` | 🎯 Pin an exact upstream provider |
-| `GET /rotate?uid=<name>` | ♻️ Whole-pool rotate: weighted random provider pick from the hub open set (cached / pinned country replaced), up to three picks verified before it answers 500 |
+| `GET /rotate?uid=<name>[&scope=global]` | ♻️ Whole-pool rotate: weighted random provider pick from the hub open set (`scope=global` adds the hub's whole provider table, bounded and minus the dead), up to three picks verified before it answers 500. Cooled targets are left out; `warning` says `cooldown_ignored` when they could not be, and adds `unchanged` when the uid keeps its exit |
+| `GET /cooldown?uid=<name>&mode=<short\|long>[&target=<provider\|ip>][&cidr=<1-32>]` | 🧊 Keep this uid off the target for 1h (short) or 24h (long); an omitted target is the pinned provider's exit IP, so a uid placed by country must pass one. Entries survive `/delete` until they expire |
 | `GET /locations` | 🌍 Available countries (URnetwork provider-locations) |
 | `GET /providers?country=us&limit=600` | 📡 Raw provider list for a country |
 | `GET /status` | 📊 Per-client state and pool accounting (free/assigned/dead, quota bytes) |

@@ -190,13 +190,22 @@ The screenshot at the top of this file is a live Windscribe tab.
 `uid → local port → provider node`:
 
 ```bash
-GET /register?uid=<name>   # allocate a free port, pin one random alive exit
-GET /rotate?uid=<name>     # re-roll the same port to a new random exit
+GET /register?uid=<name>[&scope=global]   # allocate a free port, pin one random
+                            # exit from the hub's alive list (scope=global: any alive node)
+GET /rotate?uid=<name>[&scope=global]     # re-roll the same port to a new random exit
+GET /cooldown?uid=<name>&mode=<short|long>[&target=<node|ip>][&cidr=<1-32>]
+                            # keep this uid off the target for 1h (short) or 24h (long);
+                            # an omitted target is the uid's current node
 GET /node?uid=<name>&name=<node>  # pin a specific node
 GET /nodes                  # every node name in the provider
 GET /status                 # current uid → port/node mapping
 GET /delete?uid=<name>      # release the port
 ```
+
+Later picks for that uid leave cooled targets, their exit IPs, and their
+network blocks out. A pick that had to ignore the cooldown answers with
+`warning: "cooldown_ignored"`, and a rotate that keeps the node answers
+`warning: "unchanged"`; both values can arrive comma-separated.
 
 All responses are JSON; no auth (trust boundary = the network, like the pools).
 See `shared-mihomo/api/register.service.example` for the systemd unit.
