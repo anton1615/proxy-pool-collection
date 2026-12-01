@@ -226,8 +226,18 @@ Funnel listeners feed its two ports:
 | Request on your Funnel hostname | Funnel listener → gateway port | Serves |
 |---|---|---|
 | `/<prefix>/sub` | `--https 443` → `http_port` (example `17878`) | The subscription, age-encrypted; no other credential |
+| `/<prefix>/vpngate` | `--https 443` → `http_port` | The VPNGate subscription, age-encrypted; no other credential |
 | `/<prefix>/` and every other path under the prefix | `--https 443` → `http_port` | The webui and every pool API, behind HTTP Basic auth |
 | `/<prefix>/vless/<pool>/<uid>` | `--tls-terminated-tcp 8443` → `relay_port` (example `17879`) | VLESS over WebSocket: one node per pool instance |
+
+The VPNGate document takes `n`, `cc`, `proto`, `sort`, `min`, `maxping`,
+`usable`, `clean`, `maxrisk`, and `name` with the Worker's names and defaults;
+`n` is bounded from 1 to 1000. It is built from `vpngate_nodes` (the hub's
+node file) and `vpngate_ovpn_template` (this repository's `ovpn-template.json`)
+unless the config overrides them. Sealing runs once per request at roughly
+1 MB per second, so a large `n` costs about a second. A filter that matches
+nothing answers an empty `502`; missing or empty publish files answer an
+empty `503`.
 
 Every other request, the root included, gets an empty `404` and reaches
 nothing. A request under the prefix without the Basic credential gets an
@@ -383,7 +393,12 @@ it.
 8. Register one instance while a download runs through another — or delete a
    disposable one if no pool can register at the moment. The download
    continues.
-9. On any failure from step 0 on, withdraw both Funnel listeners — the two
+9. Fetch `/<prefix>/vpngate?cc=JP` and decrypt it with the age identity
+   (step 2's identity); start mihomo on the decrypted document and confirm
+   it loads and lists the nodes. Then fetch it with `n=1000` and confirm the
+   answer arrives in seconds: the document parses and the sealing cost stays
+   bounded.
+10. On any failure from step 0 on, withdraw both Funnel listeners — the two
    `off` commands above — before reporting the failure. You judge the
    recorded throughput; a no-go withdraws both as well.
 
