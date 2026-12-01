@@ -30,8 +30,9 @@ KEEPALIVE = (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
 
 
 def _read_head(sock, deadline):
-    """Every byte read up to the end of the header block. None when the head
-    does not end by the deadline or within MAX_HEAD_BYTES, or the peer ends first."""
+    """Every byte read through the end of the header block, anything after it
+    that arrived in the same block included. None when the head does not end
+    by the deadline or within MAX_HEAD_BYTES, or the peer ends first."""
     data = bytearray()
     while True:
         remaining = deadline - time.monotonic()
@@ -210,7 +211,7 @@ class Relay:
             try:
                 upstream = socket.create_connection((LOOPBACK, port), timeout=self.header_timeout)
             except OSError:
-                # A listener that cannot be connected to is a child that is down: the next reconcile reads the listeners again.
+                # A listener that cannot be connected to may mean the child is down: wake one reconcile.
                 self.mihomo.report_dead()
                 conn.sendall(BAD_GATEWAY)
                 return

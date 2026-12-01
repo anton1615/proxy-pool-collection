@@ -1,6 +1,6 @@
-"""Load and validate the gateway config named by PPC_GATEWAY_CONFIG.
+"""The gateway's config: its schema, its validation, and the loader.
 
-There is no default inside the checkout: the repository scanner reads every
+No default lives in the checkout: the repository scanner reads every
 file under webui/, so the runtime config lives elsewhere.
 """
 import json

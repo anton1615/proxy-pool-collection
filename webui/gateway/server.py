@@ -26,10 +26,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import ageenc, profile
 from .log import log_event
-# The shell's own allowlists: the gateway forwards exactly what the shell forwards.
-from server import FORWARD_REQ_HEADERS, FORWARD_RESP_HEADERS
+from .profile import LOOPBACK
+# Inside this package `server` names the shell, webui/server.py, whose allowlists the gateway forwards.
+import server as shell
 
-LOOPBACK = "127.0.0.1"
 SAFE_HEADERS = (("Referrer-Policy", "no-referrer"),
                 ("X-Content-Type-Options", "nosniff"),
                 ("Cache-Control", "no-store"))
@@ -75,7 +75,7 @@ def forward_headers(hdrs, prefix_path):
     what the gateway answers, so neither comes from the shell. A Location
     that is not a path (another origin, or protocol-relative) is dropped.
     """
-    extra = {name: hdrs.get(name) for name in FORWARD_RESP_HEADERS
+    extra = {name: hdrs.get(name) for name in shell.FORWARD_RESP_HEADERS
              if name not in _SAFE_NAMES and name != "Content-Length" and hdrs.get(name) is not None}
     loc = hdrs.get("Location")
     if loc and loc.startswith("/") and not loc.startswith("//"):
@@ -201,7 +201,7 @@ class Handler(BaseHTTPRequestHandler):
                             skip_host=True, skip_accept_encoding=True)
             conn.putheader("Host", srv.shell_netloc)
             for name, value in self.headers.items():
-                if name in FORWARD_REQ_HEADERS and name != "Content-Length":
+                if name in shell.FORWARD_REQ_HEADERS and name != "Content-Length":
                     conn.putheader(name, value)
             if length or body:
                 conn.putheader("Content-Length", str(len(body)))
@@ -267,10 +267,11 @@ class Handler(BaseHTTPRequestHandler):
 
 class GatewayServer(ThreadingHTTPServer):
     """The public HTTP port: loopback only, capped at accept, deadline on headers."""
+    # The stdlib's backlog of 5 drops a SYN when connects land together; the relay's listen() already takes the larger default.
+    request_queue_size = 128
 
     def __init__(self, port, cfg, mihomo=None):
         self.cfg = cfg
-        # The mihomo manager, whose applied inventory the subscription is built from.
         self.mihomo = mihomo
         self.prefix = cfg["prefix"].encode("ascii")
         self.prefix_path = "/" + cfg["prefix"]

@@ -1,8 +1,7 @@
-"""The gateway's stderr log: the only place a log line is formatted.
+"""The gateway's stderr log: every request and relay line is formatted here.
 
-A leaf module, so the server, the profile builder, the mihomo manager,
-and the relay all log the same way without importing each other. A line
-never carries the prefix, a query, or a credential.
+A leaf module, so each gateway component logs the same way without
+importing the server. A line never carries the prefix, a query, or a credential.
 """
 import sys
 from datetime import datetime, timezone
@@ -28,7 +27,7 @@ def log_event(event, method, route, status, duration, path="", pool=None, uid=No
     sys.stderr.write(line + "\n")
 
 
-def log_note(pool, uid, event):
+def log_note(event, pool=None, uid=None):
     """One line for an event outside a request: an instance left out, a reload
     refused, a child that did not start. repr keeps an odd uid on one line."""
     sys.stderr.write("%s event=%s pool=%r uid=%r\n" % (_stamp(), event, pool, uid))

@@ -16,23 +16,24 @@ if __package__ in (None, ""):
 
 from . import config
 from .mihomo import Mihomo
+from .profile import LOOPBACK
 from .relay import Relay
-from .server import LOOPBACK, GatewayServer
+from .server import GatewayServer
 
 
 def start(cfg, mihomo=None):
     """Bind the HTTP port and the relay port on loopback; nothing serves yet."""
     http = GatewayServer(cfg["http_port"], cfg, mihomo)
-    relay = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    relay_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     # No SO_REUSEADDR: two bound, non-listening sockets that both set it share
     # a port on Linux, and a second gateway must stop at this bind.
     try:
-        relay.bind((LOOPBACK, cfg["relay_port"]))
+        relay_sock.bind((LOOPBACK, cfg["relay_port"]))
     except OSError:
-        relay.close()
+        relay_sock.close()
         http.server_close()
         raise
-    return http, relay
+    return http, relay_sock
 
 
 def _interrupt(signum, frame):
@@ -46,26 +47,26 @@ def main():
     try:
         cfg = config.load_config(path)
         mihomo = Mihomo(cfg)
-        http, relay = start(cfg, mihomo)
+        http, relay_sock = start(cfg, mihomo)
     except (OSError, ValueError, config.ConfigError) as exc:
         raise SystemExit("gateway: %s" % exc)
     # systemctl stop sends SIGTERM: it must end the gateway the way Ctrl-C does,
     # or the child mihomo is left running.
     signal.signal(signal.SIGTERM, _interrupt)
-    ws_relay = Relay(relay, cfg, mihomo)
+    relay = Relay(relay_sock, cfg, mihomo)
 
     try:
         mihomo.start()
         mihomo.reconcile()
-        ws_relay.start()
+        relay.start()
         sys.stderr.write("ppc gateway on http://%s:%d, relay %s:%d\n" % (
-            *http.server_address[:2], *relay.getsockname()[:2]))
+            *http.server_address[:2], *relay.sock.getsockname()[:2]))
         http.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         # The relay closes the listening socket it was given.
-        ws_relay.close()
+        relay.close()
         mihomo.close()
         http.server_close()
 

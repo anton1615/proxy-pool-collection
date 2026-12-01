@@ -63,7 +63,7 @@ def instances(pool, cfg):
     """
     record = POOLS.get(pool)
     if record is None:
-        log_note(pool, None, "profile_skip_no_adapter")
+        log_note("profile_skip_no_adapter", pool)
         return []
     url = cfg["shell_url"].rstrip("/") + record.status
     with urllib.request.urlopen(url, timeout=SHELL_TIMEOUT) as resp:
@@ -76,10 +76,10 @@ def instances(pool, cfg):
         except ValueError:
             port = None
         if not isinstance(port, int):
-            log_note(pool, uid, "profile_skip_bad_port")
+            log_note("profile_skip_bad_port", pool, uid)
             continue
         if not _valid_uid(uid):
-            log_note(pool, uid, "profile_skip_bad_uid")
+            log_note("profile_skip_bad_uid", pool, uid)
             continue
         host = parsed.hostname
         found.append({"pool": pool, "uid": uid, "type": parsed.scheme,

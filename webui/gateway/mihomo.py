@@ -45,7 +45,7 @@ def fetch(cfg):
         try:
             found = instances(pool, cfg)
         except (OSError, ValueError, http.client.HTTPException):
-            log_note(pool, None, "status_unreadable")
+            log_note("status_unreadable", pool)
             return None
         for inst in found:
             fetched["%s/%s" % (inst["pool"], inst["uid"])] = inst
@@ -222,7 +222,7 @@ class Mihomo:
             return not held
         ports = assign_ports(target, self.ports, self.cfg["listener_port_base"], self.cfg["listener_port_max"])
         if ports is None:
-            log_note(None, None, "listener_ports_exhausted")
+            log_note("listener_ports_exhausted")
             return False
         config = build_config(target, ports, self.cfg)
         self._write_config(config)
@@ -232,7 +232,7 @@ class Mihomo:
         payload = json.dumps({"payload": self._config})
         if _status(self.cfg["controller_port"], "PUT", "/configs", payload) != 204:
             self._unproven = True
-            log_note(None, None, "controller_reload_failed")
+            log_note("controller_reload_failed")
             return False
         self._apply(config, target, ports)
         return self.applied.keys() == fetched.keys()
@@ -251,7 +251,7 @@ class Mihomo:
             if _status(listener["port"], "GET", listener["ws-path"], timeout=LISTENER_TIMEOUT) is not None:
                 verified[key] = inst
             else:
-                log_note(inst["pool"], inst["uid"], "listener_unbound")
+                log_note("listener_unbound", inst["pool"], inst["uid"])
         self.applied = verified
         self.listeners = {key: ports[key] for key in verified}
         self._unproven = False
@@ -264,12 +264,10 @@ class Mihomo:
         now, held = monotonic(), False
         for pool in POOLS:
             kept = [key for key, inst in self.applied.items() if inst["pool"] == pool]
-            if not kept:
-                self._empty_since.pop(pool, None)
-            elif any(inst["pool"] == pool for inst in fetched.values()):
+            if not kept or any(inst["pool"] == pool for inst in fetched.values()):
                 self._empty_since.pop(pool, None)
             elif now - self._empty_since.setdefault(pool, now) < EMPTY_HOLD:
-                log_note(pool, None, "pool_empty_kept")
+                log_note("pool_empty_kept", pool)
                 target.update({key: self.applied[key] for key in kept})
                 held = True
         return target, held
@@ -288,13 +286,13 @@ class Mihomo:
         try:
             self.proc = subprocess.Popen([self.cfg["mihomo_bin"], "-f", self.config_path])
         except OSError:
-            log_note(None, None, "child_start_failed")
+            log_note("child_start_failed")
             return False
         _write(self.pid_path, "%d\n" % self.proc.pid)
         deadline = monotonic() + READY_TIMEOUT
         while _status(self.cfg["controller_port"], "GET", "/version") is None:
             if self.proc.poll() is not None or monotonic() >= deadline:
-                log_note(None, None, "child_not_ready")
+                log_note("child_not_ready")
                 return False
             sleep(0.05)
         return True
@@ -320,7 +318,7 @@ class Mihomo:
                 while _exe(pid) is not None and monotonic() < deadline:
                     sleep(0.05)
             else:
-                log_note(None, None, "stale_pid_left_alone pid=%d" % pid)
+                log_note("stale_pid_left_alone pid=%d" % pid)
         _unlink(self.pid_path)
 
     def _loop(self):
