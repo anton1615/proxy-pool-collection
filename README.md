@@ -231,13 +231,13 @@ else does: the path prefix, the Basic credential, and the VLESS UUID.
 Generate each from a CSPRNG:
 
 ```bash
-python3 -c 'import secrets; print(secrets.uuid4())'        # prefix
-python3 -c 'import secrets; print(secrets.uuid4())'        # vless_uuid: run again, a different UUID
+python3 -c 'import uuid; print(uuid.uuid4())'        # prefix
+python3 -c 'import uuid; print(uuid.uuid4())'        # vless_uuid: run again, a different UUID
 python3 -c 'import secrets; print(secrets.token_hex(32))'  # basic_pass: 32 random bytes
 age-keygen -o key.txt                                      # on a workstation, never on the pool host
 ```
 
-- The prefix must be lowercase, which `secrets.uuid4()` prints.
+- The prefix must be lowercase, which `uuid.uuid4()` prints.
 - `age-keygen` prints `Public key: age1…`: that is `age_recipient`. `key.txt`
   holds the matching secret key (`AGE-SECRET-KEY-1…`); it stays on the
   workstation and goes only into FlClash.
@@ -269,6 +269,9 @@ Then fill in, beyond the secrets:
   `port`, and that loopback address in `host_allowlist`; start it with
   `PPC_CONFIG` pointing at that copy, and point `shell_url` at it. The
   tailnet shell keeps its own config.
+- The shell's config must carry every pool the gateway reads — `foxy`, `urn`,
+  `ws`, and `vg`. A pool the shell does not know makes every `/sub` answer
+  `502` until its config does.
 - `public_host` is your Funnel hostname — the `.ts.net` name that
   `tailscale funnel status` prints, without the scheme. `public_port` is the
   Funnel `--tls-terminated-tcp` port (8443 in the example) that feeds the
@@ -281,6 +284,9 @@ Then fill in, beyond the secrets:
   the gateway only talks to an existing controller on `controller_port`.
 - The example loopback ports `17878`–`17980` overlap no port the repository
   documents.
+  `listener_port_base`–`listener_port_max` must leave one port for every
+  instance of all pools: the example range holds 100, and a host with more
+  instances needs a wider one.
 
 ### Publish with Tailscale Funnel
 
@@ -301,6 +307,9 @@ tailscale funnel status
   traffic takes this second port.
 - `--bg` keeps both listeners across reboots and `tailscale down` / `up`.
 - No `--proxy-protocol`: the gateway reads plain HTTP and plain TCP.
+- Funnel serves HTTPS on 443, 8443, and 10000 only. When another service holds
+  443, publish with `--https=10000` and import
+  `https://<your Funnel hostname>:10000/<prefix>/sub`; the examples keep 443.
 
 Funnel is in beta and its CLI changed in 1.52; the
 [`tailscale funnel` reference][ts-funnel-cli] is authoritative for these
@@ -374,6 +383,8 @@ it.
 Every rotation is the same: edit the config, restart the gateway
 (`sudo systemctl restart ppc-gateway`), then re-import where listed. A
 restart drops every live proxied connection; clients reconnect.
+After a start, the first request waits for the gateway's mihomo to come up —
+seconds, up to a minute on a slow disk — instead of answering `502`.
 
 | Secret | Edit | Then | What it invalidates |
 |---|---|---|---|

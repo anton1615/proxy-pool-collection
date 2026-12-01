@@ -240,6 +240,14 @@ class ControllerHandler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length))
         with srv.lock:
             srv.reloads.append((self.command, self.path, dict(self.headers), body))
+            cut = srv.cut_reloads > 0
+            if cut:
+                srv.cut_reloads -= 1
+        if cut:
+            # The controller went away mid-request: the connection ends without a response.
+            self.connection.shutdown(socket.SHUT_RDWR)
+            self.close_connection = True
+            return
         if srv.put_status == 204:
             srv.apply(json.loads(body["payload"])["listeners"])
         self._answer(srv.put_status)
@@ -253,6 +261,8 @@ class StubController(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.reloads = []
         self.put_status = 204
+        # Reloads, the next ones, that end without a response.
+        self.cut_reloads = 0
         # Listener ports that stay unbound after a reload, and the status each bound one answers.
         self.refused = frozenset()
         self.statuses = {}
@@ -276,6 +286,7 @@ class StubController(ThreadingHTTPServer):
         self.sockets.clear()
         self.reloads.clear()
         self.put_status = 204
+        self.cut_reloads = 0
         self.refused = frozenset()
         self.statuses = {}
 
@@ -435,21 +446,44 @@ class ReconcileTest(unittest.TestCase):
         answer("foxy", "a", "b")
         cases = {"controller answers 500": (CTRL.server_address[1], 500),
                  "controller refuses": (free_port(), 204)}
-        for label, (port, status) in cases.items():
-            with self.subTest(label):
-                CTRL.put_status = status
-                self.cfg["controller_port"] = port
-                log = io.StringIO()
-                with contextlib.redirect_stderr(log):
-                    self.assertFalse(self.mgr.reconcile())
-                self.assertRegex(log.getvalue(), skip_line(None, None, "controller_reload_failed"))
-                self.assertEqual(self.mgr.listeners, applied)
+        with mock.patch.object(mihomo, "RELOAD_TIMEOUT", 0.3):
+            for label, (port, status) in cases.items():
+                with self.subTest(label):
+                    CTRL.put_status = status
+                    self.cfg["controller_port"] = port
+                    log = io.StringIO()
+                    with contextlib.redirect_stderr(log):
+                        self.assertFalse(self.mgr.reconcile())
+                    self.assertRegex(log.getvalue(), skip_line(None, None, "controller_reload_failed"))
+                    self.assertEqual(self.mgr.listeners, applied)
         self.assertEqual(len(CTRL.reloads), reloads + 1)
         # The controller is back: the same inventory is applied by the next reconcile.
         self.cfg["controller_port"] = CTRL.server_address[1]
         CTRL.put_status = 204
         self.assertTrue(self.mgr.reconcile())
         self.assertEqual(sorted(self.mgr.listeners), ["foxy/a", "foxy/b"])
+
+    def test_reload_that_lost_its_answer_is_asked_again(self):
+        answer("foxy", "a")
+        self.release_ports()
+        CTRL.cut_reloads = 1
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            self.assertTrue(self.mgr.reconcile())
+        self.assertEqual(log.getvalue(), "")
+        self.assertEqual(len(CTRL.reloads), 2)
+        self.assertEqual(sorted(self.mgr.listeners), ["foxy/a"])
+
+    def test_two_reloads_without_an_answer_fail_with_one_line(self):
+        answer("foxy", "a")
+        self.release_ports()
+        CTRL.cut_reloads = 2
+        log = io.StringIO()
+        with mock.patch.object(mihomo, "RELOAD_TIMEOUT", 0.3), contextlib.redirect_stderr(log):
+            self.assertFalse(self.mgr.reconcile())
+        self.assertRegex(log.getvalue(), skip_line(None, None, "controller_reload_failed"))
+        self.assertEqual(len(CTRL.reloads), 2)
+        self.assertEqual(self.mgr.listeners, {})
 
     def test_refused_reload_forces_the_next_reconcile_to_reload(self):
         answer("foxy", "a")
@@ -656,6 +690,25 @@ class ChildTest(unittest.TestCase):
             self.assertRegex(log.getvalue(), skip_line(None, None, "child_not_ready"))
             mgr.close()
             self.assertIsNotNone(mgr.proc.poll())
+
+    def test_child_still_starting_is_awaited_not_reloaded(self):
+        cfg = self.child_config()
+        answer("foxy", "a")
+        # The child answers /version half a second in, long after the deadline start() waited.
+        with mock.patch.dict(os.environ, {"STUB_CHILD_DELAY": "0.5"}), \
+                mock.patch.object(mihomo, "READY_TIMEOUT", 0.1), \
+                mock.patch.object(mihomo, "RELOAD_TIMEOUT", 0.3):
+            mgr = mihomo.Mihomo(cfg)
+            self.addCleanup(mgr.close)
+            log = io.StringIO()
+            with contextlib.redirect_stderr(log):
+                mgr.start()
+                deadline = time.monotonic() + 5
+                while "listener_unbound" not in log.getvalue() and time.monotonic() < deadline:
+                    mgr.reconcile()
+        # Every reload reached a controller; the stub child binds nothing, so its listener stays unbound.
+        self.assertRegex(log.getvalue(), r"event=listener_unbound pool='foxy' uid='a'")
+        self.assertNotIn("controller_reload_failed", log.getvalue())
 
     def test_missing_binary_is_logged_and_nothing_is_started(self):
         cfg = self.child_config(mihomo_bin=os.path.join(self.tmp.name, "no-such-mihomo"))

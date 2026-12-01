@@ -29,10 +29,11 @@ CONFIG_NAME = "config.json"
 PORTS_NAME = "ports.json"
 PID_NAME = "mihomo.pid"
 VLESS_USER = "owner"
-READY_TIMEOUT = 10        # seconds the child gets to answer /version
+READY_TIMEOUT = 60        # seconds the child gets to answer /version: on a slow disk its start takes about that
 REAP_TIMEOUT = 5          # seconds a signalled earlier instance gets to release its ports
 EXIT_TIMEOUT = 5          # seconds the child gets to end after SIGTERM
 CONTROLLER_TIMEOUT = 5
+RELOAD_TIMEOUT = 30       # seconds a reload gets to answer: mihomo answers once the whole config is applied
 LISTENER_TIMEOUT = 2
 EMPTY_HOLD = 900          # seconds an emptied pool keeps its listeners
 DEAD_INTERVAL = 30        # least seconds between two reconciles a dead report triggered
@@ -165,6 +166,8 @@ class Mihomo:
         self.listeners = {}
         self.proc = None
         self._config = None
+        # True once the child answered /version: a child that has not is no controller yet.
+        self._ready = False
         # Nothing is proven until a reload is verified: at start, after a child
         # restart, and after a reload that failed.
         self._unproven = True
@@ -230,7 +233,7 @@ class Mihomo:
         self.ports = ports
         # The payload is the file's text: it needs no safe-path setting on the controller.
         payload = json.dumps({"payload": self._config})
-        if _status(self.cfg["controller_port"], "PUT", "/configs", payload) != 204:
+        if not self._reload(payload):
             self._unproven = True
             log_note("controller_reload_failed")
             return False
@@ -274,8 +277,10 @@ class Mihomo:
 
     def _ensure_child(self):
         """False when a child is configured and cannot be readied: the reload would reach no controller."""
-        if not self.cfg["mihomo_bin"] or (self.proc is not None and self.proc.poll() is None):
+        if not self.cfg["mihomo_bin"]:
             return True
+        if self.proc is not None and self.proc.poll() is None:
+            return self._ready or self._await_child()
         return self._start_child()
 
     def _start_child(self):
@@ -289,13 +294,33 @@ class Mihomo:
             log_note("child_start_failed")
             return False
         _write(self.pid_path, "%d\n" % self.proc.pid)
+        return self._await_child()
+
+    def _await_child(self):
+        """Wait for the child's controller; True once /version answered."""
         deadline = monotonic() + READY_TIMEOUT
         while _status(self.cfg["controller_port"], "GET", "/version") is None:
             if self.proc.poll() is not None or monotonic() >= deadline:
                 log_note("child_not_ready")
                 return False
             sleep(0.05)
+        self._ready = True
         return True
+
+    def _reload(self, payload):
+        """Send the reload; True on the 204 that says it was applied. A reload that
+        got no answer is asked again once the controller answers /version: mihomo
+        applies a config before it answers, and that answer can be late or lost."""
+        port = self.cfg["controller_port"]
+        status = _status(port, "PUT", "/configs", payload, timeout=RELOAD_TIMEOUT)
+        if status is not None:
+            return status == 204
+        deadline = monotonic() + RELOAD_TIMEOUT
+        while _status(port, "GET", "/version", timeout=1) is None:
+            if monotonic() >= deadline:
+                return False
+            sleep(0.05)
+        return _status(port, "PUT", "/configs", payload, timeout=RELOAD_TIMEOUT) == 204
 
     def _reap_stale(self):
         """Signal the pid an earlier run left only when it runs the configured binary:
