@@ -8,12 +8,16 @@
   GET /status             -> 現有 uid 對照表
   GET /delete?uid=N       -> 釋放 port
 """
-import json, os, random, threading, time, urllib.request
+import ipaddress, json, os, random, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATE = os.environ.get("SHARED_MIHOMO_REG_STATE", os.path.join(BASE, "register.json"))
+COOLDOWN = os.environ.get("SHARED_MIHOMO_COOLDOWN_STATE",
+                          os.path.join(os.path.dirname(STATE), "cooldown.json"))
+ALIVE_NODES = os.environ.get("SHARED_MIHOMO_ALIVE_NODES",
+                             "/var/lib/vpngate-hub/publish/alive-nodes.json")
 API = os.environ.get("SHARED_MIHOMO_API", "http://127.0.0.1:7910")
 API_HOST = API.split("//", 1)[-1].split(":")[0]
 PORTS = list(range(int(os.environ.get("SHARED_MIHOMO_PORT_BASE", "7911")),
@@ -40,6 +44,78 @@ def _save(d):
         json.dump(d, fh, indent=1, sort_keys=True)
     os.replace(tmp, STATE)
 
+def _cooldown_load():
+    try:
+        with open(COOLDOWN, encoding="utf-8") as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except Exception:
+        _log("cooldown state unreadable, starting empty:", COOLDOWN)
+        return {}
+
+def _cooldown_prune(d):
+    now = time.time()
+    for uid in list(d):
+        live = [e for e in d[uid] if e.get("until", 0) > now]
+        if live:
+            d[uid] = live
+        else:
+            del d[uid]
+
+def _cooldown_save(d):
+    tmp = COOLDOWN + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(d, fh, indent=1, sort_keys=True)
+    os.replace(tmp, COOLDOWN)
+
+def _exit_ip(name):
+    ip = (name or "").rsplit("-", 1)[-1]
+    parts = ip.split(".")
+    if len(parts) == 4 and all(x.isdigit() and int(x) <= 255 for x in parts):
+        return ip
+    return None
+
+def _alive_ips():
+    try:
+        with open(ALIVE_NODES, encoding="utf-8") as fh:
+            ips = {n.get("ip") for n in json.load(fh).get("nodes") or [] if n.get("ip")}
+        return ips or None
+    except FileNotFoundError:
+        _log("alive file missing, using every alive node:", ALIVE_NODES)
+        return None
+    except Exception as e:
+        _log("alive file unreadable, using every alive node:", ALIVE_NODES, repr(e))
+        return None
+
+def _cooldown_filter(uid, names):
+    d = _cooldown_load()
+    _cooldown_prune(d)
+    entries = d.get(uid) or []
+    if not entries:
+        return names
+    targets = {e["target"] for e in entries}
+    ips = {e["ip"] for e in entries if e.get("ip")}
+    blocks = []
+    for e in entries:
+        if e.get("ip") and e.get("prefix"):
+            try:
+                blocks.append(ipaddress.ip_network("%s/%d" % (e["ip"], e["prefix"]), strict=False))
+            except ValueError:
+                pass
+    out = []
+    for n in names:
+        if n in targets:
+            continue
+        ip = _exit_ip(n)
+        if ip and ip in ips:
+            continue
+        if ip and any(ipaddress.ip_address(ip) in b for b in blocks):
+            continue
+        out.append(n)
+    return out
+
 def _ctrl(path, payload=None, method=None):
     data = json.dumps(payload).encode() if payload is not None else b""
     req = urllib.request.Request(API + path, data=data or b"",
@@ -56,7 +132,7 @@ def _nodes():
 def _node_names():
     return [p["name"] for p in _nodes()]
 
-def _pin(port, name=None, alive_only=True):
+def _pin(port, uid=None, name=None, alive_only=True, scope=None):
     nodes = _nodes()
     names = [p["name"] for p in nodes]
     if alive_only:
@@ -65,11 +141,28 @@ def _pin(port, name=None, alive_only=True):
         al = names
     if not al:
         raise RuntimeError("no provider nodes")
-    pick = name if name else random.choice(al)
     if name and name not in names:
         raise KeyError("node not exist: %s" % name)
+    warning = None
+    pick = name
+    if pick is None:
+        if scope != "global":
+            alive_ips = _alive_ips()
+            if alive_ips is not None:
+                narrowed = [n for n in al if _exit_ip(n) in alive_ips]
+                if narrowed:
+                    al = narrowed
+                else:
+                    _log("alive file leaves no candidate, using every alive node")
+        if uid:
+            allowed = _cooldown_filter(uid, al)
+            if not allowed:
+                allowed = al
+                warning = "cooldown_ignored"
+            al = allowed
+        pick = random.choice(al)
     _ctrl("/proxies/p%d" % port, {"name": pick})
-    return pick
+    return pick, warning
 
 def _idle_tracker():
     """背景輪詢:記住每條連線的下載量最後一次變化的時間。
@@ -161,6 +254,35 @@ class H(BaseHTTPRequestHandler):
                     return self._send(200, {"count": len(out), "clients": out})
                 if not uid:
                     return self._send(400, {"error": "uid required"})
+                if u.path == "/cooldown":
+                    mode = q.get("mode", "")
+                    if mode not in ("short", "long"):
+                        return self._send(400, {"error": "mode must be short or long"})
+                    cidr = q.get("cidr")
+                    if cidr is not None:
+                        try:
+                            cidr = int(cidr)
+                        except ValueError:
+                            cidr = 0
+                        if not 1 <= cidr <= 32:
+                            return self._send(400, {"error": "cidr must be 1..32"})
+                    target = q.get("target") or (st.get(uid) or {}).get("node")
+                    if not target:
+                        return self._send(404, {"error": "not registered", "uid": uid})
+                    ip = _exit_ip(target)
+                    until = time.time() + (3600 if mode == "short" else 86400)
+                    d = _cooldown_load()
+                    entries = [e for e in d.get(uid, []) if e.get("target") != target]
+                    entries.append({"target": target, "ip": ip,
+                                    "prefix": cidr if ip else None, "until": until})
+                    d[uid] = entries
+                    _cooldown_prune(d)
+                    _cooldown_save(d)
+                    return self._send(200, {"uid": uid, "target": target, "until": until,
+                                            "cidr": cidr if ip else None})
+                scope = q.get("scope") or None
+                if scope not in (None, "global"):
+                    return self._send(400, {"error": "scope must be global"})
                 if u.path == "/register":
                     if uid in st:
                         return self._send(200, {"uid": uid, "port": st[uid]["port"], "note": "already registered",
@@ -170,23 +292,32 @@ class H(BaseHTTPRequestHandler):
                     if not free:
                         return self._send(503, {"error": "all ports taken", "count": len(st)})
                     port = random.choice(free)
-                    node = _pin(port)
+                    node, warn = _pin(port, uid, scope=scope)
                     st[uid] = {"port": port, "node": node, "added": time.time()}
                     _save(st)
                     _log("%s: -> port %d, node %s" % (uid, port, node))
-                    return self._send(200, {"uid": uid, "port": port, "node": node,
-                                            "proxy": "http://%s:%d" % (API_HOST, port),
-                                            "controller": API})
+                    body = {"uid": uid, "port": port, "node": node,
+                            "proxy": "http://%s:%d" % (API_HOST, port),
+                            "controller": API}
+                    if warn:
+                        body["warning"] = warn
+                    return self._send(200, body)
                 if uid not in st:
                     return self._send(404, {"error": "not registered", "uid": uid}) if u.path != "/delete" else self._send(200, {"deleted": False})
                 if u.path == "/rotate":
-                    st[uid]["node"] = _pin(st[uid]["port"]); _save(st)
-                    _log("%s: rotate -> %s" % (uid, st[uid]["node"]))
+                    prev = st[uid].get("node")
+                    node, warn = _pin(st[uid]["port"], uid, scope=scope)
+                    st[uid]["node"] = node; _save(st)
+                    _log("%s: rotate -> %s" % (uid, node))
                     killed = _kill_idle_conns(st[uid]["port"])
-                    return self._send(200, {"uid": uid, "port": st[uid]["port"], "node": st[uid]["node"],
-                                            "killed_idle_conns": killed})
+                    body = {"uid": uid, "port": st[uid]["port"], "node": node,
+                            "killed_idle_conns": killed}
+                    warns = [w for w in (warn, "unchanged" if node == prev else None) if w]
+                    if warns:
+                        body["warning"] = ",".join(warns)
+                    return self._send(200, body)
                 if u.path == "/node":
-                    st[uid]["node"] = _pin(st[uid]["port"], q.get("name")); _save(st)
+                    st[uid]["node"], _ = _pin(st[uid]["port"], uid, q.get("name")); _save(st)
                     killed = _kill_idle_conns(st[uid]["port"])
                     return self._send(200, {"uid": uid, "port": st[uid]["port"], "node": st[uid]["node"],
                                             "killed_idle_conns": killed})
