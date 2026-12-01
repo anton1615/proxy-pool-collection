@@ -17,7 +17,12 @@ def load(name="wspool_bind"):
 
 class WindscribeBindTest(unittest.TestCase):
     def test_api_bind_defaults_to_the_data_plane_bind(self):
-        mod = load()
+        old = os.environ.pop("API_BIND_HOST", None)
+        try:
+            mod = load("wspool_bind_plain")
+        finally:
+            if old is not None:
+                os.environ["API_BIND_HOST"] = old
         self.assertEqual(mod.API_BIND_HOST, mod.BIND_HOST)
 
     def test_api_bind_env_override_keeps_the_front_bind(self):

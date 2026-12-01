@@ -75,7 +75,6 @@ class UrnCooldownTest(unittest.TestCase):
         self.wrapper.instances[uid] = inst
         return inst
 
-    # --- route contract ---
 
     def test_cooldown_contract_table(self):
         self.add_instance("outlook", proxy="p1")
@@ -128,7 +127,6 @@ class UrnCooldownTest(unittest.TestCase):
         self.wrapper.store.put_cooldown("u", "9.9.9.9", None, None, time.time() - 1)
         self.assertEqual(self.wrapper.store.cooldowns("u"), [])
 
-    # --- pick: cooldown filter, global scope, dedupe ---
 
     def open_set(self, providers):
         write_json(self.hub_open, {"updated_at": time.time(), "providers": providers})
@@ -191,7 +189,6 @@ class UrnCooldownTest(unittest.TestCase):
         self.assertEqual(pid, "p1")
 
     def test_location_fallback_groups_by_hub_exit_ip(self):
-        # no hub-open: the location-list fallback must group by hub.sqlite's exit IP
         make_hub_db(self.hub_db, [
             ("a", "us", time.time(), 9.0, 0, "5.5.5.5"),
             ("b", "us", time.time(), 8.0, 0, "5.5.5.5"),
@@ -208,7 +205,6 @@ class UrnCooldownTest(unittest.TestCase):
         picks = {self.wrapper.pick_provider("u")[0] for _ in range(20)}
         self.assertEqual(picks, {"c"})
 
-    # --- rotate and register warnings ---
 
     def test_rotate_reports_combined_warning(self):
         self.open_set([{"id": "p1", "sp": 9.0, "fail": 0, "ip": "1.1.1.1"}])

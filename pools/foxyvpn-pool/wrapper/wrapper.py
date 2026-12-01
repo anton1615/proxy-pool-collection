@@ -2063,7 +2063,6 @@ def detect_bind_host() -> str | None:
 
 
 def api_bind_host(args: argparse.Namespace) -> str:
-    """The API socket's address; the relays and their URLs keep --bind-host."""
     return args.api_bind_host or args.bind_host
 
 

@@ -129,7 +129,6 @@ class RegisterApiTest(unittest.TestCase):
         finally:
             StubController.fail = False
 
-    # --- cooldown contract ---
 
     def cooldown_file(self):
         with open(self.cooldown.name, encoding="utf-8") as fh:
@@ -201,7 +200,6 @@ class RegisterApiTest(unittest.TestCase):
         targets = [e["target"] for e in self.cooldown_file()["cd-e"]]
         self.assertEqual(targets, ["3.3.3.3"])
 
-    # --- candidate scope and cooldown filter ---
 
     def test_default_pick_uses_alive_file(self):
         self.write_alive(["1.1.1.1"])

@@ -426,8 +426,6 @@ class Gateway:
 
 
 class GatewayCase(unittest.TestCase):
-    """One gateway process over stub pools and the shell a subclass builds."""
-
     @classmethod
     def setUpClass(cls):
         cls.pinned, _ = age_testkit.known_answer()
@@ -653,8 +651,6 @@ class GatewaySystemTest(GatewayCase):
 
 
 class RealShellPageTest(GatewayCase):
-    """The page rewrite against the real shell in webui/server.py, not a stub."""
-
     def make_shell(self, pools):
         import server
         cfg = {"listen": "127.0.0.1",

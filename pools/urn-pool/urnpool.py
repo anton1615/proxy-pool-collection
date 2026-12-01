@@ -80,7 +80,7 @@ DEFAULT_DB = os.path.join(HERE, "db.sqlite")
 DEFAULT_URNPROXY = os.environ.get("URNPROXY", os.path.expanduser("~/urnproxy"))
 HUB_OPEN = os.path.join(HERE, "hub-open.json")   # urn-hub.py's open set
 HUB_DB = os.path.join(HERE, "hub.sqlite")        # urn-hub.py's provider table
-DEAD_FAILS = 3                     # hub.sqlite sp_fail at or above this = proven dead
+DEAD_FAILS = 3
 PICK_WEIGHTS = (1.0, 0.0)          # tier 1 any scored provider / tier 2 unmeasured fallback
 PICK_MEMORY = 100                  # never re-hand-out a node picked in the last N picks
 API_URL = "https://api.bringyour.com"
@@ -261,13 +261,10 @@ class Store:
         self.db.commit()
 
     def cooldowns(self, uid: str) -> list[dict]:
-        """Live cooldown entries for one uid; expired rows are pruned here."""
-        now = time.time()
-        self.db.execute("DELETE FROM cooldown WHERE until<=?", (now,))
-        self.db.commit()
         rows = self.db.execute(
-            "SELECT target, ip, prefix, until FROM cooldown WHERE uid=?",
-            (uid,)).fetchall()
+            "SELECT target, ip, prefix, until FROM cooldown"
+            " WHERE uid=? AND until>?",
+            (uid, time.time())).fetchall()
         return [{"target": r["target"], "ip": r["ip"],
                  "prefix": r["prefix"], "until": r["until"]} for r in rows]
 
@@ -1162,9 +1159,7 @@ class Wrapper:
                 if await asyncio.to_thread(self.exit_alive, inst):
                     ok = True
                     break
-            restored = False
             if not ok:
-                restored = True
                 country, proxy = orig
                 if not proxy and self.store.cooldowns(uid):
                     pid, _warn = await asyncio.to_thread(self.pick_provider, uid)
@@ -1172,9 +1167,10 @@ class Wrapper:
                         country, proxy = "", pid
                 ok = await self.rotate_upstream(uid, country, proxy,
                                                 account_retry=False)
-            new_ip = self.provider_exit_ip(inst.proxy) if inst.proxy else None
-            unchanged = (restored or inst.proxy == prev_id
-                         or bool(prev_ip and new_ip == prev_ip))
+            new_ip = None
+            if inst.proxy and inst.proxy != prev_id:
+                new_ip = self.provider_exit_ip(inst.proxy)
+            unchanged = inst.proxy == prev_id or bool(prev_ip and new_ip == prev_ip)
             body = self._instance_json(inst)
             warns = [w for w in (warning, "unchanged" if unchanged else None) if w]
             if warns:
@@ -1355,19 +1351,14 @@ class Wrapper:
         """A random provider id plus a warning, or ("", None).
 
         Prefers urn-hub's open set (hub-open.json: seen in the latest global
-        fetch AND not daemon-proven dead AND exit risk low). With
-        ``scope="global"`` the hub's whole provider table joins the set,
-        bounded to the last 48 hours and minus the hub's dead. Inside the set,
-        a weighted draw over trust tiers:
+        fetch AND not daemon-proven dead AND exit risk low). Inside it, a
+        weighted draw over trust tiers:
 
           tier 1  speed-measured (fresh or stale)     PICK_WEIGHTS[0]  (100%)
           tier 2  never measured                      PICK_WEIGHTS[1]  (0%)
 
-        A uid's live cooldown entries remove their targets, their exit IPs and
-        their network blocks before the draw; when nothing is left, the
-        unfiltered set serves with the ``cooldown_ignored`` warning. Inside a
-        tier, candidates are grouped by exit IP (a provider whose IP is
-        unknown is its own group), one group is drawn uniformly, then one
+        Inside a tier, candidates are grouped by exit IP (a provider whose IP
+        is unknown is its own group), one group is drawn uniformly, then one
         provider from it: many provider ids can share one exit IP, and picking
         between them would not change the exit. Measured nodes carried traffic
         93%/90% of the time vs 40-60% for unmeasured (serial probe, 2026-11-06).
@@ -1403,14 +1394,9 @@ class Wrapper:
                         cand = random.choices(
                             [t for t, _ in tiers],
                             weights=[w for _, w in tiers])[0]
-                        allowed, warning = self._cooldown_ok(uid, cand)
+                        allowed = self._cooldown_ok(uid, cand)
                         if not allowed:
                             allowed, warning = cand, "cooldown_ignored"
-                        # one draw per exit IP: group candidates by IP (a
-                        # provider without a known IP is its own group), drop
-                        # recent ids/IPs, then pick a group and a member; when
-                        # the memory empties the set, the unfiltered tier still
-                        # serves (only the cooldown is a hard filter)
                         groups = self._fresh_groups(allowed)
                         if not groups:
                             for p in allowed:
@@ -1435,9 +1421,7 @@ class Wrapper:
         providers = self.provider_list(l["name"], limit=600, max_age=self.WARM_STALE)
         if not providers:
             return "", warning
-        # the fallback list carries no exit IPs: look them up in the hub table
-        # so the cooldown filter and the grouping still work
-        allowed, warning = self._cooldown_ok(uid, providers, lookup_ips=True)
+        allowed = self._cooldown_ok(uid, providers, lookup_ips=True)
         if not allowed:
             allowed, warning = providers, "cooldown_ignored"
         groups: dict[str, list] = {}
@@ -1451,10 +1435,7 @@ class Wrapper:
         return self.pick_provider()[0]
 
     def _fresh_groups(self, cand: list[dict]) -> dict[str, list]:
-        """Candidates grouped by exit IP, minus the recent picks and IPs.
-
-        The caller holds ``_recent_lock``.
-        """
+        # The caller holds _recent_lock.
         groups: dict[str, list] = {}
         for p in cand:
             if p["id"] in self._recent_picks:
@@ -1466,13 +1447,13 @@ class Wrapper:
         return groups
 
     def _cooldown_ok(self, uid: str, provs: list[dict],
-                     lookup_ips: bool = False) -> tuple[list[dict], str | None]:
+                     lookup_ips: bool = False) -> list[dict]:
         """Drop a uid's cooled targets, exit IPs and network blocks."""
         if not uid:
-            return provs, None
+            return provs
         entries = self.store.cooldowns(uid)
         if not entries:
-            return provs, None
+            return provs
         targets = {e["target"] for e in entries}
         target_ips = set()
         blocks = []
@@ -1489,7 +1470,7 @@ class Wrapper:
             pid = p["id"]
             ip = p.get("ip") or hub_ips.get(pid)
             if lookup_ips and ip and not p.get("ip"):
-                p["ip"] = ip          # fallback grouping needs the resolved IP
+                p["ip"] = ip
             if pid in targets:
                 continue
             if ip and ip in target_ips:
@@ -1497,7 +1478,7 @@ class Wrapper:
             if ip and any(ipaddress.ip_address(ip) in b for b in blocks):
                 continue
             out.append(p)
-        return out, None
+        return out
 
     def hub_ip_map(self, ids: list[str]) -> dict[str, str]:
         """exit_ip per provider id, from the hub's provider table."""
@@ -1542,21 +1523,11 @@ class Wrapper:
                 for r in rows]
 
     def provider_exit_ip(self, pid: str) -> str | None:
-        """Exit IP of a provider id: the hub table first, then the open set."""
         if not pid:
             return None
-        try:
-            db = sqlite3.connect("file:%s?mode=ro" % HUB_DB, uri=True)
-            try:
-                row = db.execute(
-                    "SELECT exit_ip FROM providers WHERE client_id=?",
-                    (pid,)).fetchone()
-            finally:
-                db.close()
-            if row and row[0]:
-                return row[0]
-        except sqlite3.Error:
-            pass
+        ip = self.hub_ip_map([pid]).get(pid)
+        if ip:
+            return ip
         try:
             with open(HUB_OPEN, encoding="utf-8") as fh:
                 for p in json.load(fh).get("providers") or []:
@@ -1972,7 +1943,6 @@ def detect_bind_host() -> str | None:
 
 
 def api_bind_host(args: argparse.Namespace) -> str:
-    """The API socket's address; the relays and their URLs keep --bind-host."""
     return args.api_bind_host or args.bind_host
 
 

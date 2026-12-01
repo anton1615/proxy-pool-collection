@@ -38,11 +38,11 @@ def _state():
     except Exception:
         return {}
 
-def _save(d):
-    tmp = STATE + ".tmp"
+def _save(d, path=STATE):
+    tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(d, fh, indent=1, sort_keys=True)
-    os.replace(tmp, STATE)
+    os.replace(tmp, path)
 
 def _cooldown_load():
     try:
@@ -63,12 +63,6 @@ def _cooldown_prune(d):
             d[uid] = live
         else:
             del d[uid]
-
-def _cooldown_save(d):
-    tmp = COOLDOWN + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(d, fh, indent=1, sort_keys=True)
-    os.replace(tmp, COOLDOWN)
 
 def _exit_ip(name):
     ip = (name or "").rsplit("-", 1)[-1]
@@ -281,7 +275,7 @@ class H(BaseHTTPRequestHandler):
                                     "prefix": cidr if ip else None, "until": until})
                     d[uid] = entries
                     _cooldown_prune(d)
-                    _cooldown_save(d)
+                    _save(d, COOLDOWN)
                     return self._send(200, {"uid": uid, "target": target, "until": until,
                                             "cidr": cidr if ip else None})
                 scope = q.get("scope") or None

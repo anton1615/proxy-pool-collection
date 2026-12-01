@@ -70,7 +70,7 @@ def default_bind_host():
     return "127.0.0.1"
 
 BIND_HOST = os.environ.get("BIND_HOST") or default_bind_host()
-API_BIND_HOST = os.environ.get("API_BIND_HOST") or BIND_HOST   # API socket only; fronts keep BIND_HOST
+API_BIND_HOST = os.environ.get("API_BIND_HOST") or BIND_HOST
 PUBLIC_HOST = os.environ.get("PUBLIC_HOST", "")
 API = "https://api.windscribe.com"
 WS_PORT = int(os.environ.get("WS_PORT", 443))

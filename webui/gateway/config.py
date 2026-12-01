@@ -16,7 +16,6 @@ INT_KEYS = ("public_port", "http_port", "relay_port", "controller_port",
             "listener_port_base", "listener_port_max", "http_max_connections",
             "relay_max_connections", "header_timeout", "idle_timeout", "max_body_bytes")
 STRING_KEYS = tuple(key for key in KEYS if key not in INT_KEYS)
-# Keys a deployed config may omit; validate fills the default into the config.
 OPTIONAL_KEYS = {
     "vpngate_nodes": "/var/lib/vpngate-hub/publish/hub-nodes.json",
     "vpngate_ovpn_template": "shared-mihomo/mihomo/ovpn-template.json",
@@ -40,7 +39,7 @@ def validate(cfg):
         raise ConfigError("config must be a JSON object")
     for key, default in OPTIONAL_KEYS.items():
         cfg.setdefault(key, default)
-    for key in KEYS + tuple(OPTIONAL_KEYS):
+    for key in KEYS:
         if key not in cfg:
             raise ConfigError("missing key %s" % key)
     for key in STRING_KEYS + tuple(OPTIONAL_KEYS):

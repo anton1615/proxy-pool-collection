@@ -128,7 +128,6 @@ def sort_nodes(nodes, sort):
 
 
 def select(nodes, params):
-    """Filter, sort, keep the first node per exit IP, slice to n."""
     nodes = filter_nodes(nodes, params)
     nodes = sort_nodes(nodes, params.get("sort") or "score")
     seen, out = set(), []
@@ -189,7 +188,6 @@ def render(nodes, ovpn, params, header):
 
 
 def build(cfg, params):
-    """Return (kind, text): the document, or an error kind with an empty text."""
     path = cfg["vpngate_nodes"]
     try:
         nodes = load_nodes(path)
@@ -203,10 +201,13 @@ def build(cfg, params):
         return EMPTY_FILTER, ""
     try:
         ovpn = load_template(cfg["vpngate_ovpn_template"])
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError):
         return PUBLISH_UNAVAILABLE, ""
     header = [
         "# VPNGate subscription from the ppc gateway (%s)" % cfg.get("public_host", ""),
         "# hub publish file written %s" % _iso(published),
     ]
-    return DOCUMENT, render(picked, ovpn, params, header)
+    try:
+        return DOCUMENT, render(picked, ovpn, params, header)
+    except KeyError:
+        return PUBLISH_UNAVAILABLE, ""
