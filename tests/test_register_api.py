@@ -96,6 +96,7 @@ class RegisterApiTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn(reg["port"], self.mod.PORTS)
         self.assertTrue(reg["node"].startswith("VG-"))
+        self.assertEqual(reg["proxy"], "http://127.0.0.1:%d" % reg["port"])
         code, status = self.get("/status")
         self.assertEqual(code, 200)
         self.assertIn("alpha", status["clients"])
@@ -297,6 +298,47 @@ class RegisterApiTest(unittest.TestCase):
             _, rot = self.get("/rotate?uid=sc-i")
             seen.add(rot["node"])
         self.assertIn("VG-US-2.2.2.2", seen)
+
+
+class RegisterApiAdvertiseTest(unittest.TestCase):
+    """A host that reaches the controller on loopback but is dialed on another
+    address names that address in each answer's proxy URL."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ctrl = ThreadingHTTPServer(("127.0.0.1", 0), StubController)
+        threading.Thread(target=cls.ctrl.serve_forever, daemon=True).start()
+        cls.state = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
+        cls.state.close()
+        vars = {"SHARED_MIHOMO_API": "http://127.0.0.1:%d" % cls.ctrl.server_address[1],
+                "SHARED_MIHOMO_REG_STATE": cls.state.name,
+                "SHARED_MIHOMO_ADVERTISE": "proxy.example.test"}
+        old = {k: os.environ.get(k) for k in vars}
+        os.environ.update(vars)
+        try:
+            spec = importlib.util.spec_from_file_location("register_api_advertise", REG)
+            cls.mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(cls.mod)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), cls.mod.H)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.ctrl.shutdown()
+        os.unlink(cls.state.name)
+
+    def test_register_answer_names_the_advertised_host(self):
+        url = "http://127.0.0.1:%d/register?uid=adv" % self.srv.server_address[1]
+        with urllib.request.urlopen(url, timeout=5) as r:
+            body = json.loads(r.read())
+        self.assertEqual(body["proxy"], "http://proxy.example.test:%d" % body["port"])
 
 
 if __name__ == "__main__":

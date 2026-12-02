@@ -19,7 +19,10 @@ COOLDOWN = os.environ.get("SHARED_MIHOMO_COOLDOWN_STATE",
 ALIVE_NODES = os.environ.get("SHARED_MIHOMO_ALIVE_NODES",
                              "/var/lib/vpngate-hub/publish/alive-nodes.json")
 API = os.environ.get("SHARED_MIHOMO_API", "http://127.0.0.1:7910")
-API_HOST = API.split("//", 1)[-1].split(":")[0]
+# The host each answer's proxy URL names: SHARED_MIHOMO_ADVERTISE where clients
+# dial another address than the controller's.
+API_HOST = (os.environ.get("SHARED_MIHOMO_ADVERTISE")
+            or API.split("//", 1)[-1].split(":")[0])
 PORTS = list(range(int(os.environ.get("SHARED_MIHOMO_PORT_BASE", "7911")),
                    int(os.environ.get("SHARED_MIHOMO_PORT_END", "7951"))))
 # rotate 後斬掉這個 port 上閒置的 keep-alive 連線,讓下一個請求必走新節點(新出口 IP)。
