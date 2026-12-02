@@ -19,7 +19,5 @@
   "relay_max_connections": 64,
   "header_timeout": 10,
   "idle_timeout": 900,
-  "max_body_bytes": 1048576,
-  "vpngate_nodes": "/var/lib/vpngate-hub/publish/hub-nodes.json",
-  "vpngate_ovpn_template": "shared-mihomo/mihomo/ovpn-template.json"
+  "max_body_bytes": 1048576
 }
