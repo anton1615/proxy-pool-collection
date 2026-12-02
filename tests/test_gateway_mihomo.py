@@ -600,7 +600,7 @@ class ReconcileTest(unittest.TestCase):
         with contextlib.redirect_stderr(log):
             self.assertTrue(mgr.reconcile())
         self.assertEqual(sorted(mgr.listeners), ["foxy/a"])
-        self.assertNotIn("status_unreadable", log.getvalue())
+        self.assertEqual(log.getvalue(), "")
 
     def test_state_directory_and_files_are_private(self):
         state = os.path.join(self.tmp.name, "state")

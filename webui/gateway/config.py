@@ -66,7 +66,7 @@ def validate(cfg):
     if (not isinstance(pools, list) or not pools
             or not all(isinstance(pool, str) and pool in POOLS for pool in pools)
             or len(set(pools)) != len(pools)):
-        raise ConfigError("pools must list each known pool id at most once")
+        raise ConfigError("pools must be a non-empty list of known pool ids, each at most once")
     cfg["pools"] = list(pools)
     if cfg["listener_port_base"] <= cfg["controller_port"] <= cfg["listener_port_max"]:
         # A listener on the controller's port cannot bind, yet the controller answers its proof.

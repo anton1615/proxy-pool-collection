@@ -394,8 +394,8 @@ the next fetch. After the last instance of a pool goes away, the pool keeps
 its listeners for fifteen minutes, because a pool that restarts reports
 empty before its instances are back; until then the subscription answers
 `502`, and after that the pool's nodes and group disappear. The gateway
-reads four pool ids through
-the shell — `foxy`, `urn`, `ws`, and `vg` — with one node per instance, named
+reads the pools its config names — `foxy`, `urn`, `ws`, and `vg` by default
+— through the shell, with one node per instance, named
 as the pool's own `/sub` names it (`foxyvpn-<uid>`, `urn-<uid>`, `ws-<uid>`,
 `vg-<uid>`), and one group per pool. Rayobyte is not read.
 
