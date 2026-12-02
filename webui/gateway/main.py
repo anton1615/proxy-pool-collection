@@ -61,7 +61,8 @@ def funnel(cfg, run=subprocess.run):
     # tailscale refuses to turn off a listener that is already down, so ask first.
     served = json.loads(tailscale("serve", "status", "--json"))
     for flag, kind, _ in listeners:
-        if any(key.endswith(":%s" % flag.split("=")[1]) for key in served.get(kind) or {}):
+        # Web keys read "<host>:<port>"; TCP keys are the bare port.
+        if any(key.rsplit(":", 1)[-1] == flag.split("=")[1] for key in served.get(kind) or {}):
             tailscale("funnel", flag, "off")
 
 def _interrupt(signum, frame):

@@ -18,7 +18,7 @@ PUBLISH = [["tailscale", "funnel", "--bg", "--https=10000", "http://127.0.0.1:17
            ["tailscale", "funnel", "--bg", "--tls-terminated-tcp=8443", "tcp://127.0.0.1:17879"]]
 WITHDRAW = [["tailscale", "funnel", "--https=443", "off"],
             ["tailscale", "funnel", "--tls-terminated-tcp=8443", "off"]]
-BOTH_UP = json.dumps({"Web": {"gateway.test:443": {}}, "TCP": {"gateway.test:8443": {}}})
+BOTH_UP = json.dumps({"Web": {"gateway.test:443": {}}, "TCP": {"8443": {}}})
 NOTHING_UP = json.dumps({"Web": {}, "TCP": {}})
 
 
@@ -108,7 +108,7 @@ class FunnelSwitchTest(unittest.TestCase):
         self.assertEqual(commands, [STATUS])
 
     def test_off_leaves_listeners_on_other_ports_alone(self):
-        other = json.dumps({"Web": {"gateway.test:10000": {}}, "TCP": {"gateway.test:10000": {}}})
+        other = json.dumps({"Web": {"gateway.test:10000": {}}, "TCP": {"10000": {}}})
         commands, run = recorder(other)
         main.funnel(make_config(funnel=False), run)
         self.assertEqual(commands, [STATUS])
