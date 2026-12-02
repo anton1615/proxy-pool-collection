@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/anton1615/proxy-pool-collection/internal/eventlog"
+	"github.com/anton1615/proxy-pool-collection/internal/foxyclient"
 	"github.com/anton1615/proxy-pool-collection/internal/front"
 	"github.com/anton1615/proxy-pool-collection/internal/jsonw"
 	"github.com/anton1615/proxy-pool-collection/internal/store"
@@ -46,6 +48,17 @@ type Options struct {
 	PublicBase   int
 	InternalBase int
 	ReadyTimeout time.Duration
+	Guardian     string
+	ProbeEvery   time.Duration
+	RotateFrac   float64
+	// Probe is injected by tests; production uses the FxA/Guardian client.
+	Probe func(string) (ProbeResult, error)
+}
+
+// ProbeResult is one quota probe outcome.
+type ProbeResult struct {
+	Quota foxyclient.Quota
+	Dead  bool
 }
 
 // Instance is one client port with its front and backend.
@@ -66,24 +79,28 @@ type Instance struct {
 
 // Account is one pool token row.
 type Account struct {
-	Token     string
-	Email     string
-	UID       string
-	QuotaMax  int64
-	QuotaLeft int64
-	State     string
-	Assigned  string
+	Token      string
+	Email      string
+	UID        string
+	QuotaMax   int64
+	QuotaLeft  int64
+	QuotaReset string
+	State      string
+	Assigned   string
 }
 
 // Pool is the foxy role.
 type Pool struct {
 	opt    Options
+	client *foxyclient.Client
 	db     *store.DB
 	events *eventlog.Log
 
 	mu      sync.Mutex
 	inst    map[string]*Instance
 	backoff map[string]int
+
+	healAt map[string]time.Time
 
 	srv    *http.Server
 	closed chan struct{}
@@ -107,6 +124,15 @@ func New(opt Options) (*Pool, error) {
 	if opt.ReadyTimeout == 0 {
 		opt.ReadyTimeout = readyTimeout
 	}
+	if opt.ProbeEvery == 0 {
+		opt.ProbeEvery = 15 * time.Minute
+	}
+	if opt.RotateFrac == 0 {
+		opt.RotateFrac = 0.05
+	}
+	if opt.Guardian == "" {
+		opt.Guardian = os.Getenv("FOXYVPN_GUARDIAN")
+	}
 	if opt.FoxyBin == "" {
 		opt.FoxyBin = os.Getenv("FOXYVPN_BIN")
 	}
@@ -125,8 +151,18 @@ func New(opt Options) (*Pool, error) {
 		db.Close()
 		return nil, err
 	}
+	if opt.Probe == nil {
+		opt.Probe = nil // production probe is bound after client construction
+	}
 	p := &Pool{opt: opt, db: db, events: events, inst: map[string]*Instance{},
-		backoff: map[string]int{}, closed: make(chan struct{})}
+		backoff: map[string]int{}, closed: make(chan struct{}), healAt: map[string]time.Time{}}
+	p.client = foxyclient.New()
+	if p.opt.Guardian != "" {
+		p.client.Guardian = p.opt.Guardian
+	}
+	if p.opt.Probe == nil {
+		p.opt.Probe = p.networkProbe
+	}
 	if err := p.loadInstances(); err != nil {
 		p.Close()
 		return nil, err
@@ -162,8 +198,12 @@ func (p *Pool) Run(ctx context.Context) error {
 func (p *Pool) loops(ctx context.Context) {
 	rec := time.NewTicker(time.Second)
 	flush := time.NewTicker(5 * time.Second)
+	slow := time.NewTicker(time.Minute)
+	probe := time.NewTicker(p.opt.ProbeEvery)
 	defer rec.Stop()
 	defer flush.Stop()
+	defer slow.Stop()
+	defer probe.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -174,6 +214,11 @@ func (p *Pool) loops(ctx context.Context) {
 			p.recoverOnce()
 		case <-flush.C:
 			p.flushAll()
+		case <-slow.C:
+			p.rotationCheck()
+			p.healCheck()
+		case <-probe.C:
+			go p.probeAll()
 		}
 	}
 }
@@ -323,8 +368,10 @@ func (p *Pool) bindLocked(in *Instance) bool {
 	fr := &front.Server{Bind: p.opt.BindHost, Port: in.PublicPort, Log: p.events,
 		Every: time.Minute}
 	if err := fr.Start(func() (front.Target, error) {
-		return front.Target{Addr: p.backendAddr(in), UID: in.UID,
-			Backend: p.backendAddr(in)}, nil
+		p.mu.Lock()
+		addr := p.backendAddr(in)
+		p.mu.Unlock()
+		return front.Target{Addr: addr, UID: in.UID, Backend: addr}, nil
 	}); err != nil {
 		return false
 	}
@@ -432,7 +479,7 @@ func (p *Pool) respawn(uid string, delay time.Duration) {
 func (p *Pool) accounts() []Account {
 	var out []Account
 	_ = p.db.Do(func(conn *sql.DB) error {
-		rows, err := conn.Query("SELECT token,email,uid,quota_max,quota_left,state,assigned_to FROM accounts")
+		rows, err := conn.Query("SELECT token,email,uid,quota_max,quota_left,state,assigned_to,quota_reset FROM accounts")
 		if err != nil {
 			return err
 		}
@@ -440,7 +487,7 @@ func (p *Pool) accounts() []Account {
 		for rows.Next() {
 			var a Account
 			if err := rows.Scan(&a.Token, &a.Email, &a.UID, &a.QuotaMax,
-				&a.QuotaLeft, &a.State, &a.Assigned); err != nil {
+				&a.QuotaLeft, &a.State, &a.Assigned, &a.QuotaReset); err != nil {
 				return err
 			}
 			out = append(out, a)
@@ -556,8 +603,18 @@ func (p *Pool) poolFile(uid string) string {
 
 func (p *Pool) writePoolFile(uid string, tokens []string) string {
 	path := p.poolFile(uid)
+	// foxyvpn dies when the first token fails the FxA exchange, so put
+	// probe-verified tokens (quota known) ahead of never-probed ones.
+	probed := map[string]bool{}
+	for _, a := range p.accounts() {
+		if a.QuotaMax > 0 || a.QuotaReset != "" {
+			probed[a.Token] = true
+		}
+	}
+	ordered := append([]string(nil), tokens...)
+	sort.SliceStable(ordered, func(i, j int) bool { return probed[ordered[i]] && !probed[ordered[j]] })
 	var b strings.Builder
-	for _, t := range tokens {
+	for _, t := range ordered {
 		b.WriteString(t)
 		b.WriteString("\n")
 	}
@@ -756,6 +813,216 @@ func (p *Pool) sendJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
 	w.Write(body)
+}
+
+// ---- quota probe and token rotation ----
+
+func (p *Pool) setAccountQuota(token string, q foxyclient.Quota) {
+	_ = p.db.Do(func(conn *sql.DB) error {
+		_, err := conn.Exec("UPDATE accounts SET quota_max=?,quota_left=?,quota_reset=? WHERE token=?",
+			q.Max, q.Left, q.Reset, token)
+		return err
+	})
+}
+
+// networkProbe is the production probe: fresh OAuth, Guardian quota headers,
+// two-strike death on a revoked session or a rejected access token.
+func (p *Pool) networkProbe(token string) (ProbeResult, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		access, err := p.client.OAuth(token)
+		if err != nil {
+			var apiErr *foxyclient.APIError
+			if errors.As(err, &apiErr) && apiErr.Errno == 110 {
+				if attempt == 0 {
+					time.Sleep(1500 * time.Millisecond)
+					continue
+				}
+				return ProbeResult{Dead: true}, nil
+			}
+			if attempt == 0 {
+				time.Sleep(time.Second)
+				continue
+			}
+			return ProbeResult{}, err
+		}
+		q, err := p.client.FetchQuota(access)
+		if err != nil {
+			if errors.Is(err, foxyclient.ErrRejected) {
+				if attempt == 0 {
+					_ = p.client.Activate(access)
+					continue
+				}
+				return ProbeResult{Dead: true}, nil
+			}
+			if attempt == 0 {
+				time.Sleep(time.Second)
+				continue
+			}
+			return ProbeResult{}, err
+		}
+		return ProbeResult{Quota: q}, nil
+	}
+	return ProbeResult{}, errors.New("probe: unreachable")
+}
+
+// probeAll refreshes quota for every non-quarantined account, then sweeps dead
+// tokens into quarantine so later cycles skip them.
+func (p *Pool) probeAll() {
+	accounts := p.accounts()
+	work := make(chan Account)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	ok, dead, failed := 0, 0, 0
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for a := range work {
+				if a.State == "quarantined" {
+					continue
+				}
+				res, err := p.opt.Probe(a.Token)
+				mu.Lock()
+				switch {
+				case err != nil:
+					failed++
+				case res.Dead:
+					dead++
+					p.setState(a.Token, "dead", "")
+				default:
+					ok++
+					p.setAccountQuota(a.Token, res.Quota)
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	for _, a := range accounts {
+		work <- a
+	}
+	close(work)
+	wg.Wait()
+	swept := p.quarantineDead()
+	p.events.Emit("probe_cycle", map[string]any{"n": len(accounts), "ok": ok,
+		"dead": dead, "failed": failed, "quarantined": swept})
+}
+
+func (p *Pool) quarantineDead() int {
+	var n int
+	_ = p.db.Do(func(conn *sql.DB) error {
+		res, err := conn.Exec("UPDATE accounts SET state='quarantined', assigned_to='' WHERE state='dead'")
+		if err != nil {
+			return err
+		}
+		affected, _ := res.RowsAffected()
+		n = int(affected)
+		return nil
+	})
+	return n
+}
+
+func (p *Pool) accountMap() map[string]Account {
+	out := map[string]Account{}
+	for _, a := range p.accounts() {
+		out[a.Token] = a
+	}
+	return out
+}
+
+func serves(a Account, token, uid string) bool {
+	return a.Token == token && a.State == "assigned" && a.Assigned == uid
+}
+
+// rotationCheck swaps tokens when an instance has no live token or when even
+// its healthiest token is under the quota fraction.
+func (p *Pool) rotationCheck() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	accounts := p.accountMap()
+	for _, in := range p.inst {
+		if len(in.Tokens) == 0 {
+			continue
+		}
+		alive := false
+		var best, limit int64
+		for _, t := range in.Tokens {
+			a := accounts[t]
+			if serves(a, t, in.UID) {
+				alive = true
+			}
+			if a.QuotaLeft > best {
+				best = a.QuotaLeft
+			}
+			if a.QuotaMax > limit {
+				limit = a.QuotaMax
+			}
+		}
+		if !alive || (limit > 0 && float64(best) < float64(limit)*p.opt.RotateFrac) {
+			p.rotateTokensLocked(in)
+		}
+	}
+}
+
+// healCheck replaces only the dead members of a mixed set, with a per-uid
+// cooldown so a failing backend cannot churn tokens.
+func (p *Pool) healCheck() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	accounts := p.accountMap()
+	for _, in := range p.inst {
+		if time.Since(p.healAt[in.UID]) < 5*time.Minute {
+			continue
+		}
+		var dead, alive []string
+		for _, t := range in.Tokens {
+			if serves(accounts[t], t, in.UID) {
+				alive = append(alive, t)
+			} else {
+				dead = append(dead, t)
+			}
+		}
+		if len(dead) == 0 || len(alive) == 0 {
+			continue
+		}
+		fresh := p.allocateLocked(in.UID, len(dead))
+		if len(fresh) == 0 {
+			continue
+		}
+		p.healAt[in.UID] = time.Now()
+		tokens := append(append([]string(nil), alive...), fresh...)
+		if !p.swapTokensLocked(in, tokens) {
+			p.releaseLocked(fresh)
+		}
+	}
+}
+
+func (p *Pool) rotateTokensLocked(in *Instance) bool {
+	fresh := p.allocateLocked(in.UID, tokensPerInstance)
+	if len(fresh) == 0 {
+		return false
+	}
+	old := in.Tokens
+	if !p.swapTokensLocked(in, fresh) {
+		p.releaseLocked(fresh)
+		return false
+	}
+	p.releaseLocked(old)
+	return true
+}
+
+func (p *Pool) swapTokensLocked(in *Instance, tokens []string) bool {
+	old := in.backend
+	oldTokens := in.Tokens
+	in.InternalPort = p.nextPortLocked("internal_port", p.opt.InternalBase)
+	in.Tokens = tokens
+	if !p.spawnLocked(in, tokens, "rotate_tokens") {
+		in.Tokens = oldTokens
+		return false
+	}
+	go retire(old)
+	in.RotatedAt = now()
+	_ = p.putStored(in)
+	return true
 }
 
 // ---- helpers ----

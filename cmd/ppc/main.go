@@ -3,14 +3,17 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/anton1615/proxy-pool-collection/internal/foxy"
+	"github.com/anton1615/proxy-pool-collection/internal/foxyclient"
 	"github.com/anton1615/proxy-pool-collection/internal/genprovider"
 	"github.com/anton1615/proxy-pool-collection/internal/mockup"
 	"github.com/anton1615/proxy-pool-collection/internal/register"
@@ -44,6 +47,8 @@ func main() {
 		fmt.Println("sanitize_scan: clean (first-party zero hits; vendored trees allowlisted)")
 	case "foxy":
 		runFoxy(os.Args[2:])
+	case "foxy-probe":
+		runFoxyProbe(os.Args[2:])
 	case "register":
 		runRegister(os.Args[2:])
 	case "gen-provider":
@@ -140,6 +145,47 @@ func runGenProvider(args []string) {
 	_ = genprovider.Generate(opt)
 }
 
+func runFoxyProbe(args []string) {
+	fs := flag.NewFlagSet("foxy-probe", flag.ExitOnError)
+	token := fs.String("token", "", "FxA session token (hex)")
+	tokenFile := fs.String("token-file", "", "file with one token per line; first is used")
+	guardian := fs.String("guardian", envOr("FOXYVPN_GUARDIAN", foxyclient.New().Guardian), "Guardian endpoint")
+	fs.Parse(args)
+	tok := foxyclient.SessionToken(*token)
+	if tok == "" && *tokenFile != "" {
+		data, err := os.ReadFile(*tokenFile)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "foxy-probe:", err)
+			os.Exit(2)
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if t := foxyclient.SessionToken(line); t != "" {
+				tok = t
+				break
+			}
+		}
+	}
+	if tok == "" {
+		fmt.Fprintln(os.Stderr, "foxy-probe: --token or --token-file required")
+		os.Exit(2)
+	}
+	c := foxyclient.New()
+	c.Guardian = *guardian
+	access, err := c.OAuth(tok)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "foxy-probe:", err)
+		os.Exit(1)
+	}
+	q, err := c.FetchQuota(access)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "foxy-probe:", err)
+		os.Exit(1)
+	}
+	out, _ := json.Marshal(map[string]any{"quota_max": q.Max,
+		"quota_left": q.Left, "quota_reset": q.Reset})
+	fmt.Println(string(out))
+}
+
 func runWebui(args []string) {
 	fs := flag.NewFlagSet("webui", flag.ExitOnError)
 	config := fs.String("config", envOr("PPC_CONFIG", ""), "shell config json")
@@ -174,5 +220,5 @@ func envFloat(key string, def float64) float64 {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: ppc <command>")
-	fmt.Fprintln(os.Stderr, "commands: foxy, register, gen-provider, webui, mock-upstream [port], sanitize [root], version")
+	fmt.Fprintln(os.Stderr, "commands: foxy, foxy-probe, register, gen-provider, webui, mock-upstream [port], sanitize [root], version")
 }
