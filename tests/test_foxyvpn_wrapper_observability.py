@@ -362,5 +362,17 @@ class RestartWindowTest(unittest.TestCase):
             probe.bind(("127.0.0.1", port))
 
 
+class ApiBindTest(unittest.TestCase):
+    def test_api_bind_defaults_to_the_data_plane_bind(self):
+        mod = load_wrapper()
+        self.assertEqual(
+            mod.api_bind_host(Namespace(bind_host="10.1.2.3", api_bind_host=None)),
+            "10.1.2.3")
+        self.assertEqual(
+            mod.api_bind_host(Namespace(bind_host="10.1.2.3",
+                                        api_bind_host="127.0.0.1")),
+            "127.0.0.1")
+
+
 if __name__ == "__main__":
     unittest.main()

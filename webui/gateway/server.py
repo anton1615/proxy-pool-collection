@@ -2,9 +2,11 @@
 
 Every request meets the gate first. A target outside the grammar, or one whose
 first path segment is not the secret prefix, gets an empty 404 and no upstream
-contact. One path under the prefix asks for no credential: the subscription,
+contact. Two paths under the prefix ask for no credential: the subscription,
 /<prefix>/sub, answers with the profile sealed to the owner's age key once
-mihomo has proven the pools' current inventory, and 502 when it has not. Under
+mihomo has proven the pools' current inventory, and 502 when it has not; the
+VPNGate document, /<prefix>/vpngate, answers the Worker's mihomo document
+built from the hub's publish files, sealed the same way. Under
 the prefix, any other request without the Basic credential gets an empty 401.
 What passes goes to Handler._under_prefix, where routes are added by path;
 what no route claims is carried to the shell unchanged, and the shell's answer
@@ -25,7 +27,7 @@ import urllib.parse
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import ageenc, profile
+from . import ageenc, profile, vpngate
 from .log import log_event, log_note
 from .profile import LOOPBACK
 # Inside this package `server` names the shell, webui/server.py, whose allowlists the gateway forwards.
@@ -144,6 +146,8 @@ class Handler(BaseHTTPRequestHandler):
         rest, query = target[1], target[2]
         if rest == "sub" and self.command == "GET":
             return self._subscription()
+        if rest == "vpngate" and self.command == "GET":
+            return self._vpngate(query)
         if not self._authorized():
             return self._send(401, (("WWW-Authenticate", CHALLENGE),))
         self._route, self._path = "proxy", "/" + rest
@@ -191,6 +195,19 @@ class Handler(BaseHTTPRequestHandler):
         sealed = ageenc.encrypt(profile.build_profile_from(found, cfg).encode("utf-8"),
                                 cfg["age_recipient"])
         return self._send(200, (("Content-Type", "text/plain; charset=utf-8"),), sealed)
+
+    def _vpngate(self, query):
+        """The VPNGate subscription: the Worker's parameters over the hub's
+        publish files, sealed to the owner's key. A filter that matches
+        nothing is 502, missing or empty publish data 503, both empty."""
+        self._route = "vpngate"
+        params = {k: v[0] for k, v in urllib.parse.parse_qs(query).items() if v}
+        kind, text = vpngate.build(self.server.cfg, params)
+        if kind != vpngate.DOCUMENT:
+            self._event = kind
+            return self._send(502 if kind == vpngate.EMPTY_FILTER else 503)
+        sealed = ageenc.encrypt(text.encode("utf-8"), self.server.cfg["age_recipient"])
+        return self._send(200, (("Content-Type", "text/yaml; charset=utf-8"),), sealed)
 
     def _forward(self, method, rest, query):
         """Carry the request to the shell as it is and the shell's answer back."""

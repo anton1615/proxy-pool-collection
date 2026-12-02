@@ -190,15 +190,30 @@ The screenshot at the top of this file is a live Windscribe tab.
 `uid → local port → provider node`:
 
 ```bash
-GET /register?uid=<name>   # allocate a free port, pin one random alive exit
-GET /rotate?uid=<name>     # re-roll the same port to a new random exit
+GET /register?uid=<name>[&scope=global]   # allocate a free port, pin one random
+                            # exit from the hub's alive list (scope=global: any alive node)
+GET /rotate?uid=<name>[&scope=global]     # re-roll the same port to a new random exit
+GET /cooldown?uid=<name>&mode=<short|long>[&target=<node|ip>][&cidr=<1-32>]
+                            # keep this uid off the target for 1h (short) or 24h (long);
+                            # an omitted target is the uid's current node
 GET /node?uid=<name>&name=<node>  # pin a specific node
 GET /nodes                  # every node name in the provider
 GET /status                 # current uid → port/node mapping
 GET /delete?uid=<name>      # release the port
 ```
 
-All responses are JSON; no auth (trust boundary = the network, like the pools).
+Later picks for that uid leave cooled targets, their exit IPs, and their
+network blocks out. A pick that had to ignore the cooldown answers with
+`warning: "cooldown_ignored"`, and a rotate that keeps the node answers
+`warning: "unchanged"`; both values can arrive comma-separated.
+A `cooldown.json` left by an earlier build of this API, `{uid: {exit IP:
+until}}` at the same path, is read as cooled exit IPs and rewritten in this
+shape by the next change.
+
+All responses are JSON. On the gateway host the API binds loopback only and
+answers under the gateway's `/<prefix>/p/vg/api/<route>` shape with the Basic
+credential; the bare port is not an entry. A host without a gateway keeps
+the network-as-boundary rule, like the pools.
 See `shared-mihomo/api/register.service.example` for the systemd unit.
 
 ## 🌐 Public gateway (Tailscale Funnel)
@@ -217,8 +232,19 @@ Funnel listeners feed its two ports:
 | Request on your Funnel hostname | Funnel listener → gateway port | Serves |
 |---|---|---|
 | `/<prefix>/sub` | `--https 443` → `http_port` (example `17878`) | The subscription, age-encrypted; no other credential |
+| `/<prefix>/vpngate` | `--https 443` → `http_port` | The VPNGate subscription, age-encrypted; no other credential |
 | `/<prefix>/` and every other path under the prefix | `--https 443` → `http_port` | The webui and every pool API, behind HTTP Basic auth |
 | `/<prefix>/vless/<pool>/<uid>` | `--tls-terminated-tcp 8443` → `relay_port` (example `17879`) | VLESS over WebSocket: one node per pool instance |
+
+The VPNGate document takes `n`, `cc`, `proto`, `sort`, `min`, `maxping`,
+`usable`, `clean`, `maxrisk`, and `name` with the Worker's names and defaults;
+`n` is bounded from 1 to 1000. It is built from `vpngate_nodes` (the hub's
+node file) and `vpngate_ovpn_template` (this repository's `ovpn-template.json`)
+unless the config overrides them. Sealing is pure-Python and runs once per
+request: `n=1000` measured 4-9 s of CPU and several MB per request, so a small
+`n` is cheap and the top of the range is not. A filter that matches
+nothing answers an empty `502`; missing or empty publish files answer an
+empty `503`.
 
 Every other request, the root included, gets an empty `404` and reaches
 nothing. A request under the prefix without the Basic credential gets an
@@ -256,6 +282,10 @@ gateway runs as:
 sudo install -d -m 0700 -o proxy /etc/ppc-gateway /var/lib/ppc-gateway/state
 sudo install -m 0600 -o proxy webui/gateway/config.example.json /etc/ppc-gateway/config.json
 sudoedit /etc/ppc-gateway/config.json
+# Only when a first-party unit calls the gateway (the rotate example does):
+# PPC_GATEWAY_URL, PPC_BASIC_USER and PPC_BASIC_PASS, readable by its unit.
+sudo install -m 0600 -o proxy /dev/null /etc/ppc-gateway/client.env
+sudoedit /etc/ppc-gateway/client.env
 ```
 
 Then fill in, beyond the secrets:
@@ -263,12 +293,13 @@ Then fill in, beyond the secrets:
 - `shell_url` is the shell the gateway forwards to. It must name an address
   the shell accepts connections on **and** that passes the shell's
   `host_allowlist` — the gateway sends `Host:` with the host of `shell_url`.
-  With the stock `webui/config.json` that is `http://127.0.0.1:8787`. A shell
-  that listens on its tailnet address needs a **second shell instance for the
-  gateway alone**: the same `pools` config, `listen` on `127.0.0.1`, another
-  `port`, and that loopback address in `host_allowlist`; start it with
-  `PPC_CONFIG` pointing at that copy, and point `shell_url` at it. The
-  tailnet shell keeps its own config.
+  One shell serves everything: `listen` on `127.0.0.1`, a `port` of its own,
+  that loopback address in `host_allowlist`, started with `PPC_CONFIG` naming
+  its config; with the stock `webui/config.json` that is
+  `http://127.0.0.1:8787`. Its `pools.<id>.upstream` entries name
+  `127.0.0.1` once each pool API is bound to loopback (`--api-bind-host` /
+  `API_BIND_HOST`); until then they name the pool API's data-plane address.
+  The shell that used to answer on the tailnet retires with that move.
 - The shell's config must carry every pool the gateway reads — `foxy`, `urn`,
   `ws`, and `vg`. A pool the shell does not know makes every `/sub` answer
   `502` until its config does.
@@ -287,6 +318,27 @@ Then fill in, beyond the secrets:
   `listener_port_base`–`listener_port_max` must leave one port for every
   instance of all pools: the example range holds 100, and a host with more
   instances needs a wider one.
+
+### Cutover: one entry
+
+The order keeps every caller working while the entries move:
+
+1. Move the callers first — the rotate unit and any script that curls a pool
+   API — to the gateway's prefixed URL with the Basic credential.
+2. Point the loopback shell's `pools.<id>.upstream` at `127.0.0.1` for one
+   pool, set that pool's API bind to loopback, restart the pool, and confirm
+   `/<prefix>/p/<pool>/status` answers through the gateway before the next
+   pool. The binds: urn `--api-bind-host 127.0.0.1`, the foxyvpn wrapper
+   `--api-bind-host 127.0.0.1`, windscribe `API_BIND_HOST=127.0.0.1`, and the
+   vpngate API's `SHARED_MIHOMO_REG_BIND=127.0.0.1` (its default).
+3. Restart urn last and outside a registration round: its restart restores
+   every instance and interrupts its fronts meanwhile.
+4. Confirm the former ports refuse — `nc -z <host> 8080` and the like — then
+   retire the tailnet shell. The SOCKS fronts stay on their tailnet address.
+
+Rollback: rebind the pool's API to its old address first (drop the flag and
+restart), then start or reconfigure the old reader; a reader that still points
+at the gateway works throughout the move.
 
 ### Publish with Tailscale Funnel
 
@@ -374,7 +426,12 @@ it.
 8. Register one instance while a download runs through another — or delete a
    disposable one if no pool can register at the moment. The download
    continues.
-9. On any failure from step 0 on, withdraw both Funnel listeners — the two
+9. Fetch `/<prefix>/vpngate?cc=JP` and decrypt it with the age identity
+   (step 2's identity); start mihomo on the decrypted document and confirm
+   it loads and lists the nodes. Then fetch it with `n=1000` and confirm the
+   answer arrives in seconds: the document parses and the sealing cost stays
+   bounded.
+10. On any failure from step 0 on, withdraw both Funnel listeners — the two
    `off` commands above — before reporting the failure. You judge the
    recorded throughput; a no-go withdraws both as well.
 
@@ -455,9 +512,11 @@ must be owned by that account.
   or refused node connections under such a flood is the accepted risk, not a
   defect.
 - Once published, the Funnel hostname appears in Certificate Transparency
-  logs and draws bot probes, which all end at the gateway's empty `404`. The
-  tailnet path does not change: the shell on port `8787` and the pool APIs
-  answer as they do without the gateway.
+  logs and draws bot probes, which all end at the gateway's empty `404`. After
+  the entry move the shell and the pool APIs bind loopback only: the gateway's
+  prefixed paths with the Basic credential are the one entry, and a tailnet
+  peer that connects to a former port is refused. The SOCKS fronts keep their
+  tailnet address, because registration pipelines dial them directly.
 
 ## 🧩 Layout
 

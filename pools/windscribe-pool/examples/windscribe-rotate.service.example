@@ -1,13 +1,21 @@
 # Rotate one node (uid=rotate) every 5 minutes — optional.
-# The API binds to the host's Tailscale address by default; curling the
-# tailnet address from the same host works, or set BIND_HOST=127.0.0.1
-# in the pool service and point this at 127.0.0.1.
+# Reads the gateway URL and its Basic credential from the environment file.
+# PPC_GATEWAY_URL is https://<public_host>/<prefix>; the pool path shapes are
+# /p/<pool>/<route> (vpngate: /p/vg/api/<route>).
+# client.env holds PPC_BASIC_USER and PPC_BASIC_PASS; install it 0600 so the
+# password never sits in a world-readable file, and curl reads it from stdin
+# (curl -K -) so it never appears in the process argv. It goes in as a base64
+# Authorization header: a quote or a backslash in the password would otherwise
+# end or change the quoted curl config line. systemd reads ExecStart with its
+# own rules (it expands % specifiers and undoes backslash escapes, even inside
+# the single quotes), so every % and \ the shell must see is written twice.
 #
 # windscribe-rotate.service
 [Unit]
 Description=windscribe-pool: rotate uid=rotate node every 5 min
-After=network.target
+After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=-/bin/sh -c 'ip=$(ip -4 addr show tailscale0 | awk "/inet /{print \\$2}" | cut -d/ -f1); /usr/bin/curl -fsS --max-time 120 "http://$ip:8094/rotate?uid=rotate"'
+EnvironmentFile=/etc/ppc-gateway/client.env
+ExecStart=/bin/sh -c 'printf "header = \\\"Authorization: Basic %%s\\\"\\n" "$(printf %%s:%%s "$PPC_BASIC_USER" "$PPC_BASIC_PASS" | base64 -w 0)" | exec /usr/bin/curl -fsS --max-time 120 -K - "$PPC_GATEWAY_URL/p/ws/rotate?uid=rotate"'

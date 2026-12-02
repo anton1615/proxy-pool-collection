@@ -2,6 +2,7 @@
 config.json
 config.env
 register.json
+cooldown.json
 ovpn-template.json
 uitoken
 

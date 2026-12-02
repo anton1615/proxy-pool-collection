@@ -138,16 +138,20 @@ ports start at 23000, inner backends at 33000. Override with
 Register a client and use it:
 
 ```bash
-curl 'http://<host>:8094/register?uid=laptop'
-# → {"uid":"laptop","public_port":23000,"socks":"socks5://<host>:23000",...}
-curl --socks5-hostname <host>:23000 https://ipinfo.io/json
+curl --user "$PPC_BASIC_USER:$PPC_BASIC_PASS" \
+  'https://<public_host>/<prefix>/p/ws/register?uid=laptop'
+# → {"uid":"laptop","public_port":23000,...}
+curl --socks5-hostname <data-plane-host>:23000 https://ipinfo.io/json
 ```
 
-mihomo consumes the subscription URL instead:
+mihomo consumes the gateway's subscription URL:
 
 ```
-http://<host>:8094/sub?uid=laptop
+https://<public_host>/<prefix>/sub
 ```
+
+Set `API_BIND_HOST=127.0.0.1` on a host that serves the API through the
+gateway; the fronts and `PUBLIC_HOST` keep their own values.
 
 DNS must resolve on the exit side (`socks5h` semantics).
 

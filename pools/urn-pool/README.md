@@ -150,7 +150,10 @@ systemctl --user enable --now urn-pool urn-speed urn-hub.timer
 ```
 
 By default the API binds to the machine's Tailscale address (port 8090).
-Override with `--bind-host`.
+Override with `--bind-host`. `--api-bind-host` moves only the API socket —
+set it to `127.0.0.1` on a host that serves the API through the gateway — and
+the relays, the subscription's `server:` host, and the advertised proxy URLs
+keep `--bind-host`.
 
 ## 🖥️ Web UI
 
@@ -195,7 +198,8 @@ every path in the table also answers under `/<TOKEN>` (`/status` and
 | `GET /sub[?uid=<name>]` | 🧾 mihomo YAML with that node (or every node) |
 | `GET /country?uid=<name>&country=<Country>` | 🔁 Move the client to another country, invisibly |
 | `GET /country?uid=<name>&provider=<uuid>` | 🎯 Pin an exact upstream provider |
-| `GET /rotate?uid=<name>` | ♻️ Whole-pool rotate: weighted random provider pick from the hub open set (cached / pinned country replaced), up to three picks verified before it answers 500 |
+| `GET /rotate?uid=<name>[&scope=global]` | ♻️ Whole-pool rotate: weighted random provider pick from the hub open set (`scope=global` adds the hub's whole provider table, bounded and minus the dead), up to three picks verified before it answers 500. Cooled targets are left out; `warning` says `cooldown_ignored` when they could not be, and adds `unchanged` when the uid keeps its exit |
+| `GET /cooldown?uid=<name>&mode=<short\|long>[&target=<provider\|ip>][&cidr=<1-32>]` | 🧊 Keep this uid off the target for 1h (short) or 24h (long); an omitted target is the pinned provider's exit IP, so a uid placed by country must pass one. Entries survive `/delete` until they expire |
 | `GET /locations` | 🌍 Available countries (URnetwork provider-locations) |
 | `GET /providers?country=us&limit=600` | 📡 Raw provider list for a country |
 | `GET /status` | 📊 Per-client state and pool accounting (free/assigned/dead, quota bytes) |
@@ -203,15 +207,16 @@ every path in the table also answers under `/<TOKEN>` (`/status` and
 Register a client and use it:
 
 ```bash
-curl 'http://<host>:8090/register?uid=laptop'
-# → {"uid":"laptop","port":21000,"proxy":"socks5://<host>:21000",...}
-curl --socks5-hostname <host>:21000 https://api.ipify.org
+curl --user "$PPC_BASIC_USER:$PPC_BASIC_PASS" \
+  'https://<public_host>/<prefix>/p/urn/register?uid=laptop'
+# → {"uid":"laptop","port":21000,...}
+curl --socks5-hostname <data-plane-host>:21000 https://api.ipify.org
 ```
 
-mihomo consumes the subscription URL instead:
+mihomo consumes the gateway's subscription URL:
 
 ```
-http://<host>:8090/sub?uid=laptop
+https://<public_host>/<prefix>/sub
 ```
 
 DNS must resolve on the exit side (`socks5h` semantics): curl uses

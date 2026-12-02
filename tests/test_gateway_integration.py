@@ -425,11 +425,14 @@ class Gateway:
         return code
 
 
-class GatewaySystemTest(unittest.TestCase):
+class GatewayCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.pinned, _ = age_testkit.known_answer()
         cls.identity = ageenc.bech32_decode(cls.pinned["identity"])[1]
+
+    def make_shell(self, pools):
+        raise NotImplementedError
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="ppc-gateway-system-")
@@ -437,7 +440,7 @@ class GatewaySystemTest(unittest.TestCase):
         self.listeners = open_listeners(LISTENER_PORTS)
         self.base = self.listeners[0].server_address[1]
         self.pools = {pool: StubPool(pool, *uids) for pool, uids in START.items()}
-        self.shell = StubShell(self.pools)
+        self.shell = self.make_shell(self.pools)
         self.ctrl = StubController()
         self.stubs = self.listeners + list(self.pools.values()) + [self.shell, self.ctrl]
         serve(self.stubs)
@@ -517,6 +520,10 @@ class GatewaySystemTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual([node["name"] for node in json.loads(opened)["proxies"]], self.node_names(found))
         self.assertEqual(opened, profile.build_profile_from(found, self.cfg))
+
+class GatewaySystemTest(GatewayCase):
+    def make_shell(self, pools):
+        return StubShell(pools)
 
     def test_inventory_is_applied_before_the_first_request(self):
         found = self.inventory()
@@ -641,6 +648,45 @@ class GatewaySystemTest(unittest.TestCase):
                 carried.append((ports[profile.node_path(pool, uid, self.cfg)], head))
                 self.assertEqual(sorted((port, heard) for port, heard in self.heard() if request_of(heard)[2]),
                                  sorted(carried))
+
+
+class RealShellPageTest(GatewayCase):
+    def make_shell(self, pools):
+        import server
+        cfg = {"listen": "127.0.0.1",
+               "host_allowlist": ["127.0.0.1"],
+               "pools": {pool: {"label": LABELS[pool],
+                                "upstream": "http://127.0.0.1:%d" % srv.server_address[1]}
+                         for pool, srv in pools.items()}}
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w") as f:
+            json.dump(cfg, f)
+        self.addCleanup(os.unlink, path)
+        saved = getattr(server, "CONFIG_PATH", None)
+        server.CONFIG_PATH = path
+        self.addCleanup(setattr, server, "CONFIG_PATH", saved)
+        cache = server._CONFIG_CACHE
+        server._CONFIG_CACHE = {"key": None, "cfg": None}
+        self.addCleanup(setattr, server, "_CONFIG_CACHE", cache)
+        return ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+
+    def test_shell_pages_carry_the_prefix(self):
+        status, headers, body = self.control("/")
+        self.assertEqual((status, headers.get("Content-Type")), (200, "text/html; charset=utf-8"))
+        self.assertIn(b'src="/%s/pools.js"' % PREFIX.encode(), body)
+        self.assertNotIn(b'src="/pools.js"', body)
+        status, headers, body = self.control("/pools.js")
+        self.assertEqual((status, headers.get("Content-Type")),
+                         (200, "application/javascript; charset=utf-8"))
+        for pool in START:
+            with self.subTest(pool):
+                self.assertIn(b'"/%s/p/%s/"' % (PREFIX.encode(), pool.encode()), body)
+
+    def test_vpngate_tab_is_the_shells_page_unchanged(self):
+        status, headers, body = self.control("/p/vg/")
+        self.assertEqual((status, headers.get("Content-Type")), (200, "text/html; charset=utf-8"))
+        self.assertGreater(len(body), 1024)
+        self.assertEqual((status, body), self.from_shell("/p/vg/"))
 
 
 if __name__ == "__main__":

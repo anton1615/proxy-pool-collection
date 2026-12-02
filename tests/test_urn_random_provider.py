@@ -64,6 +64,16 @@ class UrnRandomProviderTest(unittest.TestCase):
         # (a1/a2) must never count as a change of exit
         self.assertEqual(same_ip, 0)
 
+    def test_api_bind_defaults_to_the_data_plane_bind(self):
+        self.assertEqual(
+            self.mod.api_bind_host(argparse.Namespace(bind_host="10.1.2.3",
+                                                      api_bind_host=None)),
+            "10.1.2.3")
+        self.assertEqual(
+            self.mod.api_bind_host(argparse.Namespace(bind_host="10.1.2.3",
+                                                      api_bind_host="127.0.0.1")),
+            "127.0.0.1")
+
 
 if __name__ == "__main__":
     unittest.main()

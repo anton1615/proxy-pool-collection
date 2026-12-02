@@ -51,6 +51,7 @@ import argparse
 import asyncio
 import contextlib
 import hashlib
+import ipaddress
 import json
 import os
 import random
@@ -78,6 +79,8 @@ DEFAULT_LOG_DIR = os.path.join(HERE, "logs")
 DEFAULT_DB = os.path.join(HERE, "db.sqlite")
 DEFAULT_URNPROXY = os.environ.get("URNPROXY", os.path.expanduser("~/urnproxy"))
 HUB_OPEN = os.path.join(HERE, "hub-open.json")   # urn-hub.py's open set
+HUB_DB = os.path.join(HERE, "hub.sqlite")        # urn-hub.py's provider table
+DEAD_FAILS = 3
 PICK_WEIGHTS = (1.0, 0.0)          # tier 1 any scored provider / tier 2 unmeasured fallback
 PICK_MEMORY = 100                  # never re-hand-out a node picked in the last N picks
 API_URL = "https://api.bringyour.com"
@@ -95,7 +98,8 @@ PROBE_SAMPLE = 24                 # free 帳號每輪只探這麼多，其餘沿
 BACKEND_READY_TIMEOUT = 15.0      # port opens in ~1.4s (p90 2.4s) on live picks
 BURST_READY_TIMEOUT = 45.0        # restore/supervise fight the address-level 429 storm
 RESERVED_PATHS = {"register", "delete", "sub", "locations", "status",
-                  "country", "rotate", "providers", "favicon.ico", "ui-state"}
+                  "country", "rotate", "providers", "cooldown",
+                  "favicon.ico", "ui-state"}
 
 
 class LoginRejected(Exception):
@@ -173,6 +177,14 @@ class Store:
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS cooldown (
+                uid    TEXT NOT NULL,
+                target TEXT NOT NULL,
+                ip     TEXT,
+                prefix INTEGER,
+                until  REAL NOT NULL,
+                PRIMARY KEY (uid, target)
+            );
             """
         )
         self.db.commit()
@@ -246,6 +258,24 @@ class Store:
 
     def delete_instance(self, uid: str) -> None:
         self.db.execute("DELETE FROM instances WHERE uid=?", (uid,))
+        self.db.commit()
+
+    def cooldowns(self, uid: str) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT target, ip, prefix, until FROM cooldown"
+            " WHERE uid=? AND until>?",
+            (uid, time.time())).fetchall()
+        return [{"target": r["target"], "ip": r["ip"],
+                 "prefix": r["prefix"], "until": r["until"]} for r in rows]
+
+    def put_cooldown(self, uid: str, target: str, ip: str | None,
+                     prefix: int | None, until: float) -> None:
+        self.db.execute("DELETE FROM cooldown WHERE until<=?", (time.time(),))
+        self.db.execute(
+            "INSERT INTO cooldown(uid,target,ip,prefix,until) VALUES(?,?,?,?,?)"
+            " ON CONFLICT(uid,target) DO UPDATE SET ip=excluded.ip,"
+            " prefix=excluded.prefix, until=excluded.until",
+            (uid, target, ip, prefix, until))
         self.db.commit()
 
 
@@ -997,6 +1027,40 @@ class Wrapper:
             return 200, "text/html; charset=utf-8", UI_HTML
         if path == "/ui-state":
             return 200, "application/json", json.dumps(self.status(), indent=2)
+        if path == "/cooldown":
+            uid = one.get("uid", "").strip()
+            if not uid:
+                return 400, "text/plain", "uid is required\n"
+            mode = one.get("mode", "")
+            if mode not in ("short", "long"):
+                return 400, "text/plain", "mode must be short or long\n"
+            cidr = one.get("cidr")
+            if cidr not in (None, ""):
+                try:
+                    cidr = int(cidr)
+                except ValueError:
+                    return 400, "text/plain", "cidr must be 1..32\n"
+                if not 1 <= cidr <= 32:
+                    return 400, "text/plain", "cidr must be 1..32\n"
+            else:
+                cidr = None
+            target = one.get("target", "").strip()
+            inst = self.instances.get(uid) or self.store.instance(uid)
+            if not target:
+                if inst is None:
+                    return 404, "text/plain", "no such client\n"
+                if not inst.proxy:
+                    return 400, "text/plain", "target is required for a country-placed uid\n"
+                target = self.provider_exit_ip(inst.proxy) or inst.proxy
+            try:
+                ip = str(ipaddress.ip_address(target))
+            except ValueError:
+                ip = self.provider_exit_ip(target)
+            until = time.time() + (3600 if mode == "short" else 86400)
+            self.store.put_cooldown(uid, target, ip, cidr if ip else None, until)
+            body = {"uid": uid, "target": target, "until": until,
+                    "cidr": cidr if ip else None}
+            return 200, "application/json", json.dumps(body, indent=2)
         if path == "/register":
             uid = one.get("uid", "").strip()
             if not uid:
@@ -1004,10 +1068,20 @@ class Wrapper:
             if uid in self.instances:
                 inst = self.instances[uid]
                 return 200, "application/json", json.dumps(self._instance_json(inst), indent=2)
+            warn = None
+            proxy = one.get("proxy", "")
+            if not proxy and self.store.cooldowns(uid):
+                pid, warn = await asyncio.to_thread(self.pick_provider, uid)
+                proxy = pid
+                if not proxy:
+                    warn = "cooldown_ignored"
             inst = await self.create_instance(uid,
                                               one.get("country") or DEFAULT_COUNTRY,
-                                              one.get("proxy", ""))
-            return 200, "application/json", json.dumps(self._instance_json(inst), indent=2)
+                                              proxy)
+            body = self._instance_json(inst)
+            if warn:
+                body["warning"] = warn
+            return 200, "application/json", json.dumps(body, indent=2)
         if path == "/delete":
             uid = one.get("uid", "").strip()
             if not uid:
@@ -1039,9 +1113,14 @@ class Wrapper:
                 return 400, "text/plain", "uid is required\n"
             # a pinned provider carries its own location, so country defaults
             # only when no proxy id was given
-            country = one.get("country") or ("" if one.get("proxy") else DEFAULT_COUNTRY)
+            proxy = one.get("proxy", "")
+            country = one.get("country") or ("" if proxy else DEFAULT_COUNTRY)
+            if not proxy and self.store.cooldowns(uid):
+                pid, _warn = await asyncio.to_thread(self.pick_provider, uid)
+                if pid:
+                    country, proxy = "", pid
             try:
-                ok = await self.rotate_upstream(uid, country, one.get("proxy", ""))
+                ok = await self.rotate_upstream(uid, country, proxy)
             except ValueError as exc:
                 return 400, "text/plain", f"{exc}\n"
             if not ok:
@@ -1055,12 +1134,20 @@ class Wrapper:
             inst = self.instances.get(uid)
             if inst is None:
                 return 404, "text/plain", "no such client\n"
+            scope = one.get("scope") or ""
+            if scope not in ("", "global"):
+                return 400, "text/plain", "scope must be global\n"
             # 全池隨機：加權抽國家 → 隨機釘一顆 provider；撥不起來就重抽，
             # 三次都失敗才退回原本「同選擇重開」的行為。
             orig = (inst.country, inst.proxy)
+            prev_id = inst.proxy
+            prev_ip = self.provider_exit_ip(prev_id) if prev_id else None
             ok = False
+            warning = None
             for _ in range(3):
-                pid = await asyncio.to_thread(self.random_provider)
+                pid, warn = await asyncio.to_thread(self.pick_provider, uid, scope)
+                if warn:
+                    warning = warn
                 if not pid:
                     continue
                 # one spawn per pick: the account is unchanged, so the
@@ -1073,9 +1160,23 @@ class Wrapper:
                     ok = True
                     break
             if not ok:
-                ok = await self.rotate_upstream(uid, *orig, account_retry=False)
+                country, proxy = orig
+                if not proxy and self.store.cooldowns(uid):
+                    pid, _warn = await asyncio.to_thread(self.pick_provider, uid)
+                    if pid:
+                        country, proxy = "", pid
+                ok = await self.rotate_upstream(uid, country, proxy,
+                                                account_retry=False)
+            new_ip = None
+            if inst.proxy and inst.proxy != prev_id:
+                new_ip = self.provider_exit_ip(inst.proxy)
+            unchanged = inst.proxy == prev_id or bool(prev_ip and new_ip == prev_ip)
+            body = self._instance_json(inst)
+            warns = [w for w in (warning, "unchanged" if unchanged else None) if w]
+            if warns:
+                body["warning"] = ",".join(warns)
             return (200 if ok else 500), "application/json", json.dumps(
-                self._instance_json(inst), indent=2)
+                body, indent=2)
         return 404, "text/plain", "not found\n"
 
     def _instance_json(self, inst: Instance) -> dict:
@@ -1245,8 +1346,9 @@ class Wrapper:
                 time.sleep(1)
             time.sleep(300)
 
-    def random_provider(self) -> str:
-        """A random provider from the whole pool.
+    def pick_provider(self, uid: str = "",
+                      scope: str = "") -> tuple[str, str | None]:
+        """A random provider id plus a warning, or ("", None).
 
         Prefers urn-hub's open set (hub-open.json: seen in the latest global
         fetch AND not daemon-proven dead AND exit risk low). Inside it, a
@@ -1266,12 +1368,17 @@ class Wrapper:
         one /rotate) and concurrent rotates do not keep re-handing the same
         node or the same exit.
         """
+        warning: str | None = None
         try:
             with open(HUB_OPEN, encoding="utf-8") as fh:
                 doc = json.load(fh)
             # stale beyond one missed hub round: the fetcher died, use fallback
             if time.time() - doc["updated_at"] < 3900 and doc.get("providers"):
                 provs = doc["providers"]
+                if scope == "global":
+                    seen = {p["id"] for p in provs}
+                    provs = provs + [p for p in self.hub_providers()
+                                     if p["id"] not in seen]
                 good = [p for p in provs
                         if p.get("sp") is not None and not p.get("fail")]
                 rest = [p for p in provs
@@ -1287,32 +1394,25 @@ class Wrapper:
                         cand = random.choices(
                             [t for t, _ in tiers],
                             weights=[w for _, w in tiers])[0]
-                        # one draw per exit IP: group candidates by IP (a
-                        # provider without a known IP is its own group), drop
-                        # recent ids/IPs, then pick a group and a member
-                        groups: dict[str, list] = {}
-                        for p in cand:
-                            if p["id"] in self._recent_picks:
-                                continue
-                            key = p.get("ip") or p["id"]
-                            if key in self._recent_ips:
-                                continue
-                            groups.setdefault(key, []).append(p)
+                        allowed = self._cooldown_ok(uid, cand)
+                        if not allowed:
+                            allowed, warning = cand, "cooldown_ignored"
+                        groups = self._fresh_groups(allowed)
                         if not groups:
-                            for p in tiers[0][0]:
+                            for p in allowed:
                                 groups.setdefault(p.get("ip") or p["id"],
                                                   []).append(p)
                         key = random.choice(list(groups))
                         picked = random.choice(groups[key])
                         self._recent_picks.append(picked["id"])
                         self._recent_ips.append(key)
-                        return picked["id"]
+                        return picked["id"], warning
         except (OSError, ValueError, KeyError):
             pass
         locations = self.location_list()
         total = sum(l["providers"] for l in locations)
         if not total:
-            return ""
+            return "", warning
         pick = random.uniform(0, total)
         for l in locations:
             pick -= l["providers"]
@@ -1320,8 +1420,122 @@ class Wrapper:
                 break
         providers = self.provider_list(l["name"], limit=600, max_age=self.WARM_STALE)
         if not providers:
-            return ""
-        return random.choice(providers)["id"]
+            return "", warning
+        allowed = self._cooldown_ok(uid, providers, lookup_ips=True)
+        if not allowed:
+            allowed, warning = providers, "cooldown_ignored"
+        groups: dict[str, list] = {}
+        for p in allowed:
+            groups.setdefault(p.get("ip") or p["id"], []).append(p)
+        key = random.choice(list(groups))
+        picked = random.choice(groups[key])
+        return picked["id"], warning
+
+    def random_provider(self) -> str:
+        return self.pick_provider()[0]
+
+    def _fresh_groups(self, cand: list[dict]) -> dict[str, list]:
+        # The caller holds _recent_lock.
+        groups: dict[str, list] = {}
+        for p in cand:
+            if p["id"] in self._recent_picks:
+                continue
+            key = p.get("ip") or p["id"]
+            if key in self._recent_ips:
+                continue
+            groups.setdefault(key, []).append(p)
+        return groups
+
+    def _cooldown_ok(self, uid: str, provs: list[dict],
+                     lookup_ips: bool = False) -> list[dict]:
+        """Drop a uid's cooled targets, exit IPs and network blocks."""
+        if not uid:
+            return provs
+        entries = self.store.cooldowns(uid)
+        if not entries:
+            return provs
+        targets = {e["target"] for e in entries}
+        target_ips = set()
+        blocks = []
+        for e in entries:
+            if e["ip"] and e["prefix"]:
+                with contextlib.suppress(ValueError):
+                    blocks.append(ipaddress.ip_network(
+                        "%s/%d" % (e["ip"], e["prefix"]), strict=False))
+            with contextlib.suppress(ValueError):
+                target_ips.add(str(ipaddress.ip_address(e["target"])))
+        hub_ips = self.hub_ip_map([p["id"] for p in provs]) if lookup_ips else {}
+        out = []
+        for p in provs:
+            pid = p["id"]
+            ip = p.get("ip") or hub_ips.get(pid)
+            if lookup_ips and ip and not p.get("ip"):
+                p["ip"] = ip
+            if pid in targets:
+                continue
+            if ip and ip in target_ips:
+                continue
+            if ip and any(ipaddress.ip_address(ip) in b for b in blocks):
+                continue
+            out.append(p)
+        return out
+
+    def hub_ip_map(self, ids: list[str]) -> dict[str, str]:
+        """exit_ip per provider id, from the hub's provider table."""
+        out: dict[str, str] = {}
+        if not ids:
+            return out
+        try:
+            db = sqlite3.connect("file:%s?mode=ro" % HUB_DB, uri=True)
+            try:
+                for i in range(0, len(ids), 400):
+                    chunk = ids[i:i + 400]
+                    q = ("SELECT client_id, exit_ip FROM providers"
+                         " WHERE exit_ip IS NOT NULL AND client_id IN (%s)"
+                         % ",".join("?" * len(chunk)))
+                    for cid, ip in db.execute(q, chunk):
+                        out[cid] = ip
+            finally:
+                db.close()
+        except sqlite3.Error:
+            pass
+        return out
+
+    def hub_providers(self) -> list[dict]:
+        """scope=global: the hub's provider table, bounded and minus the dead."""
+        try:
+            db = sqlite3.connect("file:%s?mode=ro" % HUB_DB, uri=True)
+            try:
+                newest = db.execute(
+                    "SELECT MAX(last_seen) FROM providers").fetchone()[0]
+                if newest is None:
+                    return []
+                rows = db.execute(
+                    "SELECT client_id, exit_ip, sp_ewma, sp_fail FROM providers"
+                    " WHERE last_seen>=? AND sp_fail<?",
+                    (newest - 48 * 3600, DEAD_FAILS)).fetchall()
+            finally:
+                db.close()
+        except sqlite3.Error as exc:
+            log(f"global scope unavailable, using the open set: {exc}")
+            return []
+        return [{"id": r[0], "ip": r[1], "sp": r[2], "fail": r[3]}
+                for r in rows]
+
+    def provider_exit_ip(self, pid: str) -> str | None:
+        if not pid:
+            return None
+        ip = self.hub_ip_map([pid]).get(pid)
+        if ip:
+            return ip
+        try:
+            with open(HUB_OPEN, encoding="utf-8") as fh:
+                for p in json.load(fh).get("providers") or []:
+                    if p.get("id") == pid and p.get("ip"):
+                        return p["ip"]
+        except (OSError, ValueError):
+            pass
+        return None
 
     def status(self) -> dict:
         accounts = self.store.accounts()
@@ -1728,6 +1942,10 @@ def detect_bind_host() -> str | None:
     return None
 
 
+def api_bind_host(args: argparse.Namespace) -> str:
+    return args.api_bind_host or args.bind_host
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="urn pool wrapper")
     ap.add_argument("--pool", default=DEFAULT_POOL,
@@ -1741,6 +1959,9 @@ def main(argv: list[str] | None = None) -> int:
                          "(default: this host's Tailscale address)")
     ap.add_argument("--bind-wait", type=float, default=90.0,
                     help="seconds to wait for the Tailscale address to appear")
+    ap.add_argument("--api-bind-host", default=None,
+                    help="address the API listens on (default: --bind-host; "
+                         "the relays and advertised URLs keep --bind-host)")
     ap.add_argument("--api-port", type=int, default=8090)
     ap.add_argument("--poll-interval", type=float, default=300.0,
                     help="seconds between balance polls")
@@ -1782,12 +2003,13 @@ def main(argv: list[str] | None = None) -> int:
     asyncio.set_event_loop(loop)
 
     Handler.wrapper = wrapper
-    server = ThreadingHTTPServer((args.bind_host, args.api_port), Handler)
+    http_host = api_bind_host(args)
+    server = ThreadingHTTPServer((http_host, args.api_port), Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=wrapper.provider_warmer, daemon=True,
                      name="provider-warmer").start()
-    log(f"api on http://{args.bind_host}:{args.api_port}")
+    log(f"api on http://{http_host}:{args.api_port}")
 
     async def run() -> None:
         await wrapper.start()
