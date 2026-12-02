@@ -210,6 +210,11 @@ A `cooldown.json` left by an earlier build of this API, `{uid: {exit IP:
 until}}` at the same path, is read as cooled exit IPs and rewritten in this
 shape by the next change.
 
+Each `register` answer carries `proxy`, the client's `http://<host>:<port>` URL.
+`<host>` is `SHARED_MIHOMO_ADVERTISE` when that is set, else the host of
+`SHARED_MIHOMO_API`: set it where the controller is reached on loopback but
+clients dial another address.
+
 All responses are JSON. On the gateway host the API binds loopback only and
 answers under the gateway's `/<prefix>/p/vg/api/<route>` shape with the Basic
 credential; the bare port is not an entry. A host without a gateway keeps
