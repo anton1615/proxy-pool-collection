@@ -19,5 +19,7 @@
   "relay_max_connections": 64,
   "header_timeout": 10,
   "idle_timeout": 900,
-  "max_body_bytes": 1048576
+  "max_body_bytes": 1048576,
+  "funnel": true,
+  "funnel_https_port": 443
 }

@@ -735,7 +735,7 @@ class GatewayTest(unittest.TestCase):
         with open(os.path.join(GATEWAY_DIR, "config.example.json"), encoding="utf-8") as fh:
             example = json.load(fh)
         self.assertEqual(list(example)[0], "_about")
-        self.assertEqual(set(example), set(config.KEYS) | {"_about"})
+        self.assertEqual(set(example), set(config.KEYS) | {"_about", "funnel", "funnel_https_port"})
         self.assertEqual(example["idle_timeout"], 900)
 
     def test_served_pools_default_to_every_pool_and_may_name_a_subset(self):
@@ -819,7 +819,14 @@ class GatewayTest(unittest.TestCase):
         path = os.path.join(self.tmp.name, "config.json")
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(cfg, fh)
-        env = dict(os.environ, PPC_GATEWAY_CONFIG=path)
+        # The gateway publishes its listeners through tailscale; a stub keeps the real one out of reach.
+        stub = os.path.join(self.tmp.name, "bin")
+        os.mkdir(stub)
+        with open(os.path.join(stub, "tailscale"), "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(os.path.join(stub, "tailscale"), 0o755)
+        env = dict(os.environ, PPC_GATEWAY_CONFIG=path,
+                   PATH=stub + os.pathsep + os.environ["PATH"])
         proc = subprocess.Popen([sys.executable, os.path.join(GATEWAY_DIR, "main.py")],
                                 cwd=self.tmp.name, env=env, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, text=True)

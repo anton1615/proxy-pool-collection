@@ -25,6 +25,9 @@ _UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.IGNORECASE
 # Bech32 body of an X25519 recipient: 52 data characters and a 6-character checksum.
 _AGE_RECIPIENT = re.compile(r"age1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}")
 
+# The ports Funnel serves HTTPS on.
+FUNNEL_HTTPS_PORTS = (443, 8443, 10000)
+
 
 class ConfigError(Exception):
     """A config the gateway refuses to start on."""
@@ -62,6 +65,18 @@ def validate(cfg):
             or len(set(pools)) != len(pools)):
         raise ConfigError("pools must be a non-empty list of known pool ids, each at most once")
     cfg["pools"] = list(pools)
+    # Funnel on: the gateway publishes its two listeners at start. Off: it
+    # withdraws them and serves nothing; the shell and the pool APIs answer on
+    # the tailnet as they always did.
+    funnel = cfg.get("funnel", True)
+    if not isinstance(funnel, bool):
+        raise ConfigError("funnel must be true or false")
+    cfg["funnel"] = funnel
+    https_port = cfg.get("funnel_https_port", 443)
+    if (not isinstance(https_port, int) or isinstance(https_port, bool)
+            or https_port not in FUNNEL_HTTPS_PORTS):
+        raise ConfigError("funnel_https_port must be one of %s" % ", ".join(map(str, FUNNEL_HTTPS_PORTS)))
+    cfg["funnel_https_port"] = https_port
     if cfg["listener_port_base"] <= cfg["controller_port"] <= cfg["listener_port_max"]:
         # A listener on the controller's port cannot bind, yet the controller answers its proof.
         raise ConfigError("controller_port must lie outside the listener port range")

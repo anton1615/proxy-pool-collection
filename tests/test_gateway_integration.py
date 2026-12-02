@@ -388,8 +388,14 @@ class Gateway:
         path = os.path.join(tmp, "config.json")
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(cfg, fh)
+        # The gateway publishes its listeners through tailscale; a stub keeps the real one out of reach.
+        tailscale = os.path.join(tmp, "tailscale")
+        with open(tailscale, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(tailscale, 0o755)
         self.proc = subprocess.Popen([sys.executable, MAIN], cwd=tmp,
-                                     env=dict(os.environ, PPC_GATEWAY_CONFIG=path),
+                                     env=dict(os.environ, PPC_GATEWAY_CONFIG=path,
+                                              PATH=tmp + os.pathsep + os.environ.get("PATH", "")),
                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         self.lines = []
         announced = queue.Queue()

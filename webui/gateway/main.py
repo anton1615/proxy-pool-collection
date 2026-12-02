@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Start the public gateway: load the config, bind both loopback ports, bring
-mihomo up, start the relay, serve.
+mihomo up, start the relay, publish both listeners on Funnel, serve. With
+`funnel` off in the config it withdraws the listeners and serves nothing.
 
 Usage: PPC_GATEWAY_CONFIG=/path/outside/the/checkout python3 webui/gateway/main.py
 """
 import os
 import signal
 import socket
+import subprocess
 import sys
 
 if __package__ in (None, ""):
@@ -36,6 +38,25 @@ def start(cfg, mihomo=None):
     return http, relay_sock
 
 
+def funnel(cfg, run=subprocess.run):
+    """Publish both Funnel listeners, or withdraw them once the config turns
+    Funnel off. Raises OSError when tailscale refuses a command."""
+    http, tcp = "http://127.0.0.1:%d" % cfg["http_port"], "tcp://127.0.0.1:%d" % cfg["relay_port"]
+    listeners = (("--https=%d" % cfg["funnel_https_port"], http),
+                 ("--tls-terminated-tcp=%d" % cfg["public_port"], tcp))
+    for flag, target in listeners:
+        if cfg["funnel"]:
+            command = ["tailscale", "funnel", "--bg", flag, target]
+        else:
+            command = ["tailscale", "funnel", flag, "off"]
+        done = run(command, capture_output=True, text=True)
+        if done.returncode != 0:
+            lines = (done.stderr.strip() or done.stdout.strip()).splitlines()
+            raise OSError("tailscale refused '%s %s': %s" % (
+                flag, target if cfg["funnel"] else "off",
+                lines[-1] if lines else "exit %d" % done.returncode))
+
+
 def _interrupt(signum, frame):
     raise KeyboardInterrupt
 
@@ -46,8 +67,21 @@ def main():
         raise SystemExit("PPC_GATEWAY_CONFIG is not set")
     try:
         cfg = config.load_config(path)
+        if not cfg["funnel"]:
+            # Nothing to serve: the shell and the pool APIs answer on the tailnet.
+            funnel(cfg)
+            sys.stderr.write("ppc gateway: funnel is off in the config; both listeners "
+                             "withdrawn, nothing served\n")
+            signal.signal(signal.SIGTERM, _interrupt)
+            try:
+                while True:
+                    signal.pause()
+            except KeyboardInterrupt:
+                return
         mihomo = Mihomo(cfg)
         http, relay_sock = start(cfg, mihomo)
+        # Published once both ports are bound, so Funnel never forwards into a refusal.
+        funnel(cfg)
     except (OSError, ValueError, config.ConfigError) as exc:
         raise SystemExit("gateway: %s" % exc)
     # systemctl stop sends SIGTERM: it must end the gateway the way Ctrl-C does,

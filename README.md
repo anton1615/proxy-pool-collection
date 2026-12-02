@@ -336,34 +336,34 @@ Rollback: rebind the pool's API to its old address first (drop the flag and
 restart), then start or reconfigure the old reader; a reader that still points
 at the gateway works throughout the move.
 
-### Publish with Tailscale Funnel
+### Funnel on or off
 
 Funnel needs MagicDNS, HTTPS certificates, and the Funnel node attribute on
 the tailnet; the first `tailscale funnel` run asks you to approve enabling it
-and sets up the latter two ([Funnel docs][ts-funnel]). On the pool host,
-start the gateway, then publish both listeners:
+and sets up the latter two ([Funnel docs][ts-funnel]). The gateway runs the
+`tailscale funnel` commands itself, so the account it runs as must be
+allowed to: `sudo tailscale set --operator=<that account>`.
+
+Two optional config keys decide whether the public entry exists. Both take
+effect at the next gateway restart, in either direction:
+
+- `funnel` — `true` (the default) or `false`.
+- `funnel_https_port` — the Funnel HTTPS port: `443` (the default), `8443`,
+  or `10000`, the only three Funnel serves HTTPS on.
+
+| `funnel` | At every start the gateway | Serves |
+|---|---|---|
+| `true` | publishes both listeners, then binds its loopback ports | The dashboard, the pool APIs, the subscription, and the relay, as above |
+| `false` | withdraws both listeners, then binds nothing | Nothing. The shell and every pool API answer on the tailnet as they always have, `cooldown` and `rotate` included |
 
 ```bash
 tailscale funnel --bg --https=443 http://127.0.0.1:17878
 tailscale funnel --bg --tls-terminated-tcp=8443 tcp://127.0.0.1:17879
-tailscale funnel status
 ```
 
-- `--https=443` is Funnel's HTTP mode: webui, API, and subscription.
-- `--tls-terminated-tcp=8443` is the TLS-terminated TCP passthrough that
-  feeds the relay. Funnel's HTTP mode carries WebSockets unreliably, so proxy
-  traffic takes this second port.
-- `--bg` keeps both listeners across reboots and `tailscale down` / `up`.
-- No `--proxy-protocol`: the gateway reads plain HTTP and plain TCP.
-- Funnel serves HTTPS on 443, 8443, and 10000 only. When another service holds
-  443, publish with `--https=10000` and import
-  `https://<your Funnel hostname>:10000/<prefix>/sub`; the examples keep 443.
-
-Funnel is in beta and its CLI changed in 1.52; the
-[`tailscale funnel` reference][ts-funnel-cli] is authoritative for these
-flags.
-
-To withdraw both listeners — the live check does so on any failure:
+With `funnel: true` these two run at every start; `--bg` keeps both
+listeners across reboots and `tailscale down` / `up`. With `funnel: false`
+their `off` forms run instead:
 
 ```bash
 tailscale funnel --https=443 off
@@ -371,7 +371,23 @@ tailscale funnel --tls-terminated-tcp=8443 off
 tailscale funnel status    # lists nothing
 ```
 
-`tailscale funnel reset` clears the whole Funnel configuration at once.
+- `--https=443` is Funnel's HTTP mode: webui, API, and subscription.
+- `--tls-terminated-tcp=8443` is the TLS-terminated TCP passthrough that
+  feeds the relay. Funnel's HTTP mode carries WebSockets unreliably, so proxy
+  traffic takes this second port.
+- No `--proxy-protocol`: the gateway reads plain HTTP and plain TCP.
+- When another service holds 443, set `funnel_https_port` to `10000` and
+  import `https://<your Funnel hostname>:10000/<prefix>/sub`; the examples
+  keep 443.
+
+A `tailscale` command that fails stops the gateway before it serves, with
+the command and tailscale's last line in its log. `tailscale funnel reset`
+clears the whole Funnel configuration at once, other services' listeners
+included.
+
+Funnel is in beta and its CLI changed in 1.52; the
+[`tailscale funnel` reference][ts-funnel-cli] is authoritative for these
+flags.
 
 ### Import into FlClash
 
@@ -399,11 +415,12 @@ Run once, in this order, before relying on the gateway. It expects the
 example `idle_timeout` of `900` seconds, so the idle hold in step 7 outlasts
 it.
 
-0. Before anything is published, open one raw WebSocket handshake from the
+0. With the gateway started, open one raw WebSocket handshake from the
    pool host to `127.0.0.1:<relay_port>/<prefix>/vless/<pool>/<uid>` of one
    instance and confirm it answers `101`. This proves the relay and the
    listener off the public path.
-1. Publish both Funnel listeners.
+1. `funnel: true` published both Funnel listeners at that start; `tailscale
+   funnel status` lists both.
 2. Fetch `/<prefix>/sub` twice: both bodies start with
    `-----BEGIN AGE ENCRYPTED FILE-----`, and the two bodies differ.
 3. After a request that gets a `404`, a wrong-password `401`, a `HEAD`
