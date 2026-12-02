@@ -12,8 +12,10 @@ import (
 
 	"github.com/anton1615/proxy-pool-collection/internal/foxy"
 	"github.com/anton1615/proxy-pool-collection/internal/genprovider"
+	"github.com/anton1615/proxy-pool-collection/internal/mockup"
 	"github.com/anton1615/proxy-pool-collection/internal/register"
 	"github.com/anton1615/proxy-pool-collection/internal/sanitize"
+	"github.com/anton1615/proxy-pool-collection/internal/webui"
 )
 
 const version = "0.1.0"
@@ -46,6 +48,19 @@ func main() {
 		runRegister(os.Args[2:])
 	case "gen-provider":
 		runGenProvider(os.Args[2:])
+	case "webui":
+		runWebui(os.Args[2:])
+	case "mock-upstream":
+		port := 8080
+		if len(os.Args) > 2 {
+			if n, err := strconv.Atoi(os.Args[2]); err == nil {
+				port = n
+			}
+		}
+		if err := mockup.Run(port); err != nil {
+			fmt.Fprintln(os.Stderr, "mock-upstream:", err)
+			os.Exit(1)
+		}
 	case "version":
 		fmt.Println(version)
 	default:
@@ -124,6 +139,17 @@ func runGenProvider(args []string) {
 	_ = genprovider.Generate(opt)
 }
 
+func runWebui(args []string) {
+	fs := flag.NewFlagSet("webui", flag.ExitOnError)
+	config := fs.String("config", envOr("PPC_CONFIG", ""), "shell config json")
+	root := fs.String("root", ".", "checkout root holding webui/ and shared-mihomo/")
+	fs.Parse(args)
+	if err := webui.New(*config, *root).Run(); err != nil {
+		fmt.Fprintln(os.Stderr, "webui:", err)
+		os.Exit(1)
+	}
+}
+
 func envOr(key, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
@@ -147,5 +173,5 @@ func envFloat(key string, def float64) float64 {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: ppc <command>")
-	fmt.Fprintln(os.Stderr, "commands: foxy, register, gen-provider, sanitize [root], version")
+	fmt.Fprintln(os.Stderr, "commands: foxy, register, gen-provider, webui, mock-upstream [port], sanitize [root], version")
 }
