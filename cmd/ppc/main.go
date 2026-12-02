@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -19,6 +20,7 @@ import (
 	"github.com/anton1615/proxy-pool-collection/internal/register"
 	"github.com/anton1615/proxy-pool-collection/internal/sanitize"
 	"github.com/anton1615/proxy-pool-collection/internal/webui"
+	"github.com/anton1615/proxy-pool-collection/internal/ws"
 )
 
 const version = "0.1.0"
@@ -47,6 +49,8 @@ func main() {
 		fmt.Println("sanitize_scan: clean (first-party zero hits; vendored trees allowlisted)")
 	case "foxy":
 		runFoxy(os.Args[2:])
+	case "ws":
+		runWS(os.Args[2:])
 	case "foxy-probe":
 		runFoxyProbe(os.Args[2:])
 	case "register":
@@ -145,6 +149,53 @@ func runGenProvider(args []string) {
 	_ = genprovider.Generate(opt)
 }
 
+func runWS(args []string) {
+	fs := flag.NewFlagSet("ws", flag.ExitOnError)
+	base := fs.String("base", "", "pool state dir (default: cwd)")
+	listen := fs.String("listen", "", "bind host (default: tailscale0 or loopback)")
+	publicHost := fs.String("public-host", "", "host shown in socks/http links")
+	port := fs.Int("port", 0, "API port (default 8094)")
+	uiToken := fs.String("ui-token", "", "dashboard path token; empty disables UI")
+	fs.Parse(args)
+	opt := ws.DefaultOptions()
+	if *base != "" {
+		opt = withWSBase(opt, *base)
+	}
+	if *listen != "" {
+		opt.BindHost = *listen
+	}
+	if *publicHost != "" {
+		opt.PublicHost = *publicHost
+	}
+	if *port != 0 {
+		opt.APIPort = *port
+	}
+	if *uiToken != "" {
+		opt.UIToken = *uiToken
+	}
+	srv, err := ws.New(opt)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ws:", err)
+		os.Exit(1)
+	}
+	if err := srv.Run(); err != nil {
+		fmt.Fprintln(os.Stderr, "ws:", err)
+		os.Exit(1)
+	}
+}
+
+func withWSBase(opt ws.Options, base string) ws.Options {
+	opt.Base = base
+	opt.StatePath = filepath.Join(base, "state.json")
+	opt.Inbox = filepath.Join(base, "inbox")
+	opt.AccDir = filepath.Join(base, "accounts")
+	opt.Serverlist = filepath.Join(base, "serverlist.json")
+	opt.Template = filepath.Join(base, "template.udp")
+	opt.LogDir = filepath.Join(base, "logs")
+	opt.ConfDir = filepath.Join(base, "conf")
+	return opt
+}
+
 func runFoxyProbe(args []string) {
 	fs := flag.NewFlagSet("foxy-probe", flag.ExitOnError)
 	token := fs.String("token", "", "FxA session token (hex)")
@@ -220,5 +271,5 @@ func envFloat(key string, def float64) float64 {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: ppc <command>")
-	fmt.Fprintln(os.Stderr, "commands: foxy, foxy-probe, register, gen-provider, webui, mock-upstream [port], sanitize [root], version")
+	fmt.Fprintln(os.Stderr, "commands: foxy, foxy-probe, ws, register, gen-provider, webui, mock-upstream [port], sanitize [root], version")
 }
