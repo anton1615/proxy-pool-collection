@@ -4,7 +4,11 @@
 # /p/<pool>/<route> (vpngate: /p/vg/api/<route>).
 # client.env holds PPC_BASIC_USER and PPC_BASIC_PASS; install it 0600 so the
 # password never sits in a world-readable file, and curl reads it from stdin
-# (curl -K -) so it never appears in the process argv.
+# (curl -K -) so it never appears in the process argv. It goes in as a base64
+# Authorization header: a quote or a backslash in the password would otherwise
+# end or change the quoted curl config line. systemd reads ExecStart with its
+# own rules (it expands % specifiers and undoes backslash escapes, even inside
+# the single quotes), so every % and \ the shell must see is written twice.
 #
 # windscribe-rotate.service
 [Unit]
@@ -14,4 +18,4 @@ After=network-online.target
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/ppc-gateway/client.env
-ExecStart=/bin/sh -c 'printf "user = \"%s:%s\"\n" "$PPC_BASIC_USER" "$PPC_BASIC_PASS" | exec /usr/bin/curl -fsS --max-time 120 -K - "$PPC_GATEWAY_URL/p/ws/rotate?uid=rotate"'
+ExecStart=/bin/sh -c 'printf "header = \\\"Authorization: Basic %%s\\\"\\n" "$(printf %%s:%%s "$PPC_BASIC_USER" "$PPC_BASIC_PASS" | base64 -w 0)" | exec /usr/bin/curl -fsS --max-time 120 -K - "$PPC_GATEWAY_URL/p/ws/rotate?uid=rotate"'
