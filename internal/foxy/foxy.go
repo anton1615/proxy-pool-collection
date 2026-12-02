@@ -1,0 +1,807 @@
+// Package foxy serves the foxyvpn front: HTTP API, one stable SOCKS front per
+// uid, and supervised foxyvpn backends. Ported from wrapper/wrapper.py.
+package foxy
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/anton1615/proxy-pool-collection/internal/eventlog"
+	"github.com/anton1615/proxy-pool-collection/internal/front"
+	"github.com/anton1615/proxy-pool-collection/internal/jsonw"
+	"github.com/anton1615/proxy-pool-collection/internal/store"
+	"github.com/anton1615/proxy-pool-collection/internal/supervise"
+)
+
+const (
+	tokensPerInstance = 5
+	readyTimeout      = 30 * time.Second
+	swapDrain         = 300 * time.Second
+	retireStop        = 10 * time.Second
+)
+
+// Options mirror the wrapper's flags; additions are new flags only (KTD5).
+type Options struct {
+	Pool         string
+	AuthDir      string
+	PoolDir      string
+	DB           string
+	FoxyBin      string
+	APIHost      string
+	BindHost     string
+	APIPort      int
+	UIToken      string
+	PublicBase   int
+	InternalBase int
+	ReadyTimeout time.Duration
+}
+
+// Instance is one client port with its front and backend.
+type Instance struct {
+	UID          string
+	PublicPort   int
+	InternalPort int
+	Country      string
+	Proxy        string
+	Tokens       []string
+	CreatedAt    float64
+	RotatedAt    float64
+	Why          string
+
+	front   *front.Server
+	backend *supervise.Proc
+}
+
+// Account is one pool token row.
+type Account struct {
+	Token     string
+	Email     string
+	UID       string
+	QuotaMax  int64
+	QuotaLeft int64
+	State     string
+	Assigned  string
+}
+
+// Pool is the foxy role.
+type Pool struct {
+	opt    Options
+	db     *store.DB
+	events *eventlog.Log
+
+	mu      sync.Mutex
+	inst    map[string]*Instance
+	backoff map[string]int
+
+	srv    *http.Server
+	closed chan struct{}
+	once   sync.Once
+}
+
+// New opens state and loads instances.
+func New(opt Options) (*Pool, error) {
+	if opt.APIHost == "" {
+		opt.APIHost = "127.0.0.1"
+	}
+	if opt.APIPort == 0 {
+		opt.APIPort = 8080
+	}
+	if opt.PublicBase == 0 {
+		opt.PublicBase = 20000
+	}
+	if opt.InternalBase == 0 {
+		opt.InternalBase = 30000
+	}
+	if opt.ReadyTimeout == 0 {
+		opt.ReadyTimeout = readyTimeout
+	}
+	if opt.FoxyBin == "" {
+		opt.FoxyBin = os.Getenv("FOXYVPN_BIN")
+	}
+	if opt.FoxyBin == "" {
+		opt.FoxyBin = "foxyvpn"
+	}
+	if err := os.MkdirAll(opt.PoolDir, 0o700); err != nil {
+		return nil, err
+	}
+	db, err := store.Open(opt.DB, store.FoxySchema)
+	if err != nil {
+		return nil, err
+	}
+	events, err := eventlog.Open(filepath.Join(opt.PoolDir, "events.jsonl"))
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	p := &Pool{opt: opt, db: db, events: events, inst: map[string]*Instance{},
+		backoff: map[string]int{}, closed: make(chan struct{})}
+	if err := p.loadInstances(); err != nil {
+		p.Close()
+		return nil, err
+	}
+	return p, nil
+}
+
+// Run serves the API until ctx ends.
+func (p *Pool) Run(ctx context.Context) error {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", p.route)
+	p.srv = &http.Server{
+		Addr:              net.JoinHostPort(p.opt.APIHost, strconv.Itoa(p.opt.APIPort)),
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go p.restoreAll()
+	go p.loops(ctx)
+	go func() {
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), retireStop)
+		defer cancel()
+		_ = p.srv.Shutdown(shutdown)
+	}()
+	err := p.srv.ListenAndServe()
+	p.Close()
+	if err == http.ErrServerClosed {
+		return nil
+	}
+	return err
+}
+
+func (p *Pool) loops(ctx context.Context) {
+	rec := time.NewTicker(time.Second)
+	flush := time.NewTicker(5 * time.Second)
+	defer rec.Stop()
+	defer flush.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-p.closed:
+			return
+		case <-rec.C:
+			p.recoverOnce()
+		case <-flush.C:
+			p.flushAll()
+		}
+	}
+}
+
+// Close stops every front and backend.
+func (p *Pool) Close() error {
+	p.once.Do(func() {
+		close(p.closed)
+		p.mu.Lock()
+		for _, in := range p.inst {
+			p.stopLocked(in)
+		}
+		p.mu.Unlock()
+		p.events.Close()
+		p.db.Close()
+	})
+	return nil
+}
+
+func (p *Pool) stopLocked(in *Instance) {
+	if in.front != nil {
+		in.front.Close()
+		in.front = nil
+	}
+	if in.backend != nil {
+		in.backend.Stop(retireStop)
+		in.backend = nil
+	}
+}
+
+func (p *Pool) flushAll() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, in := range p.inst {
+		if in.front != nil {
+			in.front.Flush(front.Target{UID: in.UID, Backend: p.backendAddr(in)})
+		}
+	}
+}
+
+func (p *Pool) backendAddr(in *Instance) string {
+	return fmt.Sprintf("127.0.0.1:%d", in.InternalPort)
+}
+
+func (p *Pool) loadInstances() error {
+	for _, in := range p.storedInstances() {
+		p.inst[in.UID] = in
+	}
+	return nil
+}
+
+// restoreAll brings every stored instance back after a restart.
+func (p *Pool) restoreAll() {
+	for _, in := range p.storedInstances() {
+		p.mu.Lock()
+		cur, ok := p.inst[in.UID]
+		if ok && cur.front != nil {
+			p.mu.Unlock()
+			continue
+		}
+		p.inst[in.UID] = in
+		ok = p.bindLocked(in)
+		p.mu.Unlock()
+		okEv := map[string]any{"uid": in.UID, "attempt": 0, "ok": ok, "degraded": !ok, "delay": 0}
+		p.events.Emit("recovery", okEv)
+	}
+}
+
+// register returns an existing instance or creates one, waiting for readiness.
+func (p *Pool) register(uid, country, proxy string) (*Instance, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if in, ok := p.inst[uid]; ok && in.front != nil {
+		return in, nil
+	}
+	if stored := p.storedInstance(uid); stored != nil {
+		p.inst[uid] = stored
+		p.bindLocked(stored)
+		return stored, nil
+	}
+	in := &Instance{UID: uid, CreatedAt: now(),
+		PublicPort:   p.nextPortLocked("public_port", p.opt.PublicBase),
+		InternalPort: p.nextPortLocked("internal_port", p.opt.InternalBase),
+		Country:      country, Proxy: proxy}
+	in.Tokens = p.allocateLocked(uid, tokensPerInstance)
+	if err := p.putStored(in); err != nil {
+		return nil, err
+	}
+	p.inst[uid] = in
+	p.bindLocked(in)
+	return in, nil
+}
+
+func (p *Pool) delete(uid string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	in, ok := p.inst[uid]
+	if !ok {
+		in = p.storedInstance(uid)
+	}
+	if in == nil {
+		return false
+	}
+	p.stopLocked(in)
+	p.releaseLocked(in.Tokens)
+	_ = p.db.Do(func(conn *sql.DB) error {
+		_, err := conn.Exec("DELETE FROM instances WHERE uid=?", uid)
+		return err
+	})
+	delete(p.inst, uid)
+	delete(p.backoff, uid)
+	_ = os.Remove(p.poolFile(uid))
+	return true
+}
+
+// rotate repoints the upstream; the front keeps its public port and target
+// closure, so no relay is dropped.
+func (p *Pool) rotate(uid, country, proxy string) (*Instance, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	in, ok := p.inst[uid]
+	if !ok {
+		return nil, false
+	}
+	in.Country, in.Proxy = country, proxy
+	old := in.backend
+	in.InternalPort = p.nextPortLocked("internal_port", p.opt.InternalBase)
+	if !p.spawnLocked(in, in.Tokens, "rotate_upstream") {
+		return in, true
+	}
+	go retire(old)
+	in.RotatedAt = now()
+	_ = p.putStored(in)
+	return in, true
+}
+
+func retire(old *supervise.Proc) {
+	if old == nil {
+		return
+	}
+	time.Sleep(swapDrain)
+	old.Stop(retireStop)
+}
+
+// bindLocked starts the front and a backend. Caller holds p.mu.
+func (p *Pool) bindLocked(in *Instance) bool {
+	fr := &front.Server{Bind: p.opt.BindHost, Port: in.PublicPort, Log: p.events,
+		Every: time.Minute}
+	if err := fr.Start(func() (front.Target, error) {
+		return front.Target{Addr: p.backendAddr(in), UID: in.UID,
+			Backend: p.backendAddr(in)}, nil
+	}); err != nil {
+		return false
+	}
+	in.front = fr
+	return p.spawnLocked(in, in.Tokens, "create")
+}
+
+func (p *Pool) spawnLocked(in *Instance, tokens []string, why string) bool {
+	poolFile := p.writePoolFile(in.UID, tokens)
+	logPath := filepath.Join(p.opt.PoolDir, "logs", safeName(in.UID)+".log")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
+		return false
+	}
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return false
+	}
+	args := []string{
+		"--session-token", poolFile,
+		"--listen", p.backendAddr(in),
+		"--status-file", filepath.Join(p.opt.PoolDir, safeName(in.UID)+".status.json")}
+	if in.Proxy != "" {
+		args = append(args, "--proxy", in.Proxy)
+	} else if in.Country != "" {
+		args = append(args, "--country", in.Country)
+	}
+	proc, err := supervise.Start(supervise.Spec{Name: in.UID,
+		Args: append([]string{p.opt.FoxyBin}, args...), Log: logFile,
+		Env: append(os.Environ(), "PPC_UID="+in.UID)})
+	if err != nil {
+		logFile.Close()
+		return false
+	}
+	in.Why = why
+	in.backend = proc
+	p.events.Emit("spawn", map[string]any{"uid": in.UID, "why": why,
+		"pid": proc.PID(), "port": in.InternalPort})
+	return p.waitReady(in)
+}
+
+func (p *Pool) waitReady(in *Instance) bool {
+	deadline := time.Now().Add(p.opt.ReadyTimeout)
+	for time.Now().Before(deadline) {
+		select {
+		case <-in.backend.Done():
+			return false
+		case <-time.After(200 * time.Millisecond):
+		}
+		c, err := net.DialTimeout("tcp", p.backendAddr(in), time.Second)
+		if err == nil {
+			c.Close()
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Pool) recoverOnce() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for uid, in := range p.inst {
+		if in.backend == nil {
+			continue
+		}
+		select {
+		case <-in.backend.Done():
+			p.events.Emit("exit", map[string]any{"uid": uid, "why": in.Why,
+				"pid": in.backend.PID(), "code": in.backend.ExitCode(),
+				"ran_s": int64(in.backend.RanSeconds())})
+			attempt := p.backoff[uid] + 1
+			p.backoff[uid] = attempt
+			delay := []int{15, 60, 180, 300}[min(attempt-1, 3)]
+			p.events.Emit("recovery", map[string]any{"uid": uid, "attempt": attempt,
+				"ok": false, "degraded": attempt > 3, "delay": delay})
+			go p.respawn(uid, time.Duration(delay)*time.Second)
+			in.backend = nil
+		default:
+		}
+	}
+}
+
+func (p *Pool) respawn(uid string, delay time.Duration) {
+	select {
+	case <-p.closed:
+		return
+	case <-time.After(delay):
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	in, ok := p.inst[uid]
+	if !ok {
+		return
+	}
+	in.InternalPort = p.nextPortLocked("internal_port", p.opt.InternalBase)
+	if !p.spawnLocked(in, in.Tokens, "recovery") {
+		return
+	}
+	p.backoff[uid] = 0
+	p.events.Emit("recovery", map[string]any{"uid": uid, "attempt": 0, "ok": true,
+		"degraded": false, "delay": 0})
+}
+
+// ---- store ----
+
+func (p *Pool) accounts() []Account {
+	var out []Account
+	_ = p.db.Do(func(conn *sql.DB) error {
+		rows, err := conn.Query("SELECT token,email,uid,quota_max,quota_left,state,assigned_to FROM accounts")
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var a Account
+			if err := rows.Scan(&a.Token, &a.Email, &a.UID, &a.QuotaMax,
+				&a.QuotaLeft, &a.State, &a.Assigned); err != nil {
+				return err
+			}
+			out = append(out, a)
+		}
+		return rows.Err()
+	})
+	return out
+}
+
+func (p *Pool) allocateLocked(uid string, count int) []string {
+	var free []Account
+	for _, a := range p.accounts() {
+		if a.State == "free" && (a.QuotaLeft > 0 || a.QuotaMax == 0) {
+			free = append(free, a)
+		}
+	}
+	sort.Slice(free, func(i, j int) bool {
+		if free[i].QuotaLeft != free[j].QuotaLeft {
+			return free[i].QuotaLeft > free[j].QuotaLeft
+		}
+		return free[i].Email < free[j].Email
+	})
+	if len(free) > count {
+		free = free[:count]
+	}
+	tokens := make([]string, 0, len(free))
+	for _, a := range free {
+		p.setState(a.Token, "assigned", uid)
+		tokens = append(tokens, a.Token)
+	}
+	return tokens
+}
+
+func (p *Pool) releaseLocked(tokens []string) {
+	for _, t := range tokens {
+		p.setState(t, "free", "")
+	}
+}
+
+func (p *Pool) setState(token, state, assigned string) {
+	_ = p.db.Do(func(conn *sql.DB) error {
+		_, err := conn.Exec("UPDATE accounts SET state=?,assigned_to=? WHERE token=?",
+			state, assigned, token)
+		return err
+	})
+}
+
+func (p *Pool) storedInstance(uid string) *Instance {
+	var in Instance
+	var tokens string
+	err := p.db.Do(func(conn *sql.DB) error {
+		return conn.QueryRow("SELECT uid,public_port,internal_port,country,proxy,tokens,created_at,rotated_at FROM instances WHERE uid=?",
+			uid).Scan(&in.UID, &in.PublicPort, &in.InternalPort, &in.Country,
+			&in.Proxy, &tokens, &in.CreatedAt, &in.RotatedAt)
+	})
+	if err != nil {
+		return nil
+	}
+	_ = json.Unmarshal([]byte(tokens), &in.Tokens)
+	return &in
+}
+
+func (p *Pool) storedInstances() []*Instance {
+	var out []*Instance
+	_ = p.db.Do(func(conn *sql.DB) error {
+		rows, err := conn.Query("SELECT uid,public_port,internal_port,country,proxy,tokens,created_at,rotated_at FROM instances")
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var in Instance
+			var tokens string
+			if err := rows.Scan(&in.UID, &in.PublicPort, &in.InternalPort, &in.Country,
+				&in.Proxy, &tokens, &in.CreatedAt, &in.RotatedAt); err != nil {
+				return err
+			}
+			_ = json.Unmarshal([]byte(tokens), &in.Tokens)
+			out = append(out, &in)
+		}
+		return rows.Err()
+	})
+	return out
+}
+
+func (p *Pool) putStored(in *Instance) error {
+	tokens, err := json.Marshal(in.Tokens)
+	if err != nil {
+		return err
+	}
+	return p.db.Do(func(conn *sql.DB) error {
+		_, err := conn.Exec(`INSERT INTO instances(uid,public_port,internal_port,country,proxy,tokens,created_at,rotated_at)
+			VALUES(?,?,?,?,?,?,?,?)
+			ON CONFLICT(uid) DO UPDATE SET internal_port=excluded.internal_port,
+			country=excluded.country,proxy=excluded.proxy,tokens=excluded.tokens,rotated_at=excluded.rotated_at`,
+			in.UID, in.PublicPort, in.InternalPort, in.Country, in.Proxy,
+			string(tokens), in.CreatedAt, in.RotatedAt)
+		return err
+	})
+}
+
+func (p *Pool) nextPortLocked(key string, base int) int {
+	port, err := p.db.NextPort(key, base)
+	if err != nil {
+		return base
+	}
+	return port
+}
+
+func (p *Pool) poolFile(uid string) string {
+	return filepath.Join(p.opt.PoolDir, safeName(uid)+".txt")
+}
+
+func (p *Pool) writePoolFile(uid string, tokens []string) string {
+	path := p.poolFile(uid)
+	var b strings.Builder
+	for _, t := range tokens {
+		b.WriteString(t)
+		b.WriteString("\n")
+	}
+	_ = os.WriteFile(path, []byte(b.String()), 0o600)
+	return path
+}
+
+// ---- JSON views ----
+
+func (p *Pool) instanceJSON(in *Instance) map[string]any {
+	return map[string]any{
+		"uid": in.UID, "port": in.PublicPort,
+		"proxy":      fmt.Sprintf("socks5://%s:%d", p.opt.BindHost, in.PublicPort),
+		"country":    in.Country,
+		"upstream":   in.Proxy,
+		"accounts":   len(in.Tokens),
+		"created_at": in.CreatedAt, "rotated_at": in.RotatedAt,
+		"backend_alive": in.backend != nil,
+	}
+}
+
+func (p *Pool) subscription(uid string) string {
+	var list []*Instance
+	if uid != "" {
+		if in, ok := p.inst[uid]; ok {
+			list = []*Instance{in}
+		}
+	} else {
+		for _, in := range p.inst {
+			list = append(list, in)
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].UID < list[j].UID })
+	var b strings.Builder
+	b.WriteString("proxies:\n")
+	for _, in := range list {
+		fmt.Fprintf(&b, "  - name: \"foxyvpn-%s\"\n", in.UID)
+		b.WriteString("    type: socks5\n")
+		fmt.Fprintf(&b, "    server: %s\n", p.opt.BindHost)
+		fmt.Fprintf(&b, "    port: %d\n", in.PublicPort)
+		b.WriteString("    udp: false\n")
+	}
+	b.WriteString("proxy-groups:\n  - name: foxyvpn\n    type: select\n    proxies:\n")
+	for _, in := range list {
+		fmt.Fprintf(&b, "      - \"foxyvpn-%s\"\n", in.UID)
+	}
+	b.WriteString("rules:\n  - MATCH,foxyvpn\n")
+	return b.String()
+}
+
+func (p *Pool) status() map[string]any {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	accounts := p.accounts()
+	counts := map[string]int{}
+	var quota int64
+	for _, a := range accounts {
+		counts[a.State]++
+		quota += a.QuotaLeft
+	}
+	list := make([]any, 0, len(p.inst))
+	for _, in := range p.inst {
+		list = append(list, p.instanceJSON(in))
+	}
+	return map[string]any{"instances": list, "accounts": map[string]any{
+		"total": len(accounts), "free": counts["free"], "assigned": counts["assigned"],
+		"dead": counts["dead"], "quarantined": counts["quarantined"],
+		"quota_left_bytes": quota}}
+}
+
+func (p *Pool) uiState() map[string]any {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	counts := map[string]int{}
+	for _, a := range p.accounts() {
+		counts[a.State]++
+	}
+	list := make([]any, 0, len(p.inst))
+	for _, in := range p.inst {
+		item := p.instanceJSON(in)
+		if in.front != nil {
+			acc, _ := in.front.Stats()
+			item["relays"] = acc
+		}
+		st := p.statusFile(in)
+		item["accepting"] = st["accepting"]
+		item["reason"] = st["reason"]
+		item["seconds_until_expiry"] = st["seconds_until_expiry"]
+		list = append(list, item)
+	}
+	// shortcut: Remote Settings country list is not fetched yet; the UI falls
+	// back to "auto" exactly as the Python UI does on fetch failure.
+	return map[string]any{"host": p.opt.BindHost, "instances": list,
+		"countries": map[string]string{}, "accounts": map[string]int{
+			"free": counts["free"], "assigned": counts["assigned"],
+			"dead": counts["dead"], "quarantined": counts["quarantined"]}}
+}
+
+func (p *Pool) statusFile(in *Instance) map[string]any {
+	data, err := os.ReadFile(filepath.Join(p.opt.PoolDir, safeName(in.UID)+".status.json"))
+	if err != nil {
+		return map[string]any{}
+	}
+	out := map[string]any{}
+	_ = json.Unmarshal(data, &out)
+	return out
+}
+
+// ---- HTTP ----
+
+func (p *Pool) route(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	if p.opt.UIToken != "" {
+		prefix := "/" + p.opt.UIToken
+		if path == prefix {
+			http.Redirect(w, r, prefix+"/", http.StatusFound)
+			return
+		}
+		if strings.HasPrefix(path, prefix+"/") {
+			path = strings.TrimPrefix(path, prefix)
+		}
+	}
+	q := r.URL.Query()
+	switch path {
+	case "/":
+		if p.opt.UIToken != "" {
+			p.text(w, 404, "not found\n")
+			return
+		}
+		p.html(w, uiHTML)
+	case "/ui-state":
+		p.sendJSON(w, 200, p.uiState())
+	case "/register":
+		uid := q.Get("uid")
+		if uid == "" {
+			p.text(w, 400, "uid is required\n")
+			return
+		}
+		in, err := p.register(uid, q.Get("country"), q.Get("proxy"))
+		if err != nil {
+			p.text(w, 500, err.Error()+"\n")
+			return
+		}
+		p.sendJSON(w, 200, p.instanceJSON(in))
+	case "/delete":
+		ok := p.delete(q.Get("uid"))
+		code := 200
+		if !ok {
+			code = 404
+		}
+		p.sendJSON(w, code, map[string]bool{"deleted": ok})
+	case "/sub":
+		w.Header().Set("Content-Type", "text/yaml")
+		w.Write([]byte(p.subscription(q.Get("uid"))))
+	case "/list-servers":
+		p.sendJSON(w, 200, map[string]any{})
+	case "/status":
+		p.sendJSON(w, 200, p.status())
+	case "/country":
+		country, proxy := q.Get("country"), q.Get("proxy")
+		if country != "" && proxy != "" {
+			p.text(w, 400, "country and proxy are mutually exclusive\n")
+			return
+		}
+		in, ok := p.rotate(q.Get("uid"), country, proxy)
+		if !ok {
+			p.text(w, 404, "no such client\n")
+			return
+		}
+		p.sendJSON(w, 200, p.instanceJSON(in))
+	default:
+		p.text(w, 404, "not found\n")
+	}
+}
+
+func (p *Pool) text(w http.ResponseWriter, code int, body string) {
+	w.Header().Set("Content-Type", "text/plain")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	w.Write([]byte(body))
+}
+
+func (p *Pool) html(w http.ResponseWriter, body string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Write([]byte(body))
+}
+
+func (p *Pool) sendJSON(w http.ResponseWriter, code int, v any) {
+	body, err := jsonw.Marshal(v)
+	if err != nil {
+		p.text(w, 500, err.Error()+"\n")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	w.Write(body)
+}
+
+// ---- helpers ----
+
+var unsafeName = regexp.MustCompile(`[^A-Za-z0-9_.-]`)
+
+func safeName(s string) string { return unsafeName.ReplaceAllString(s, "_") }
+
+func now() float64 { return float64(time.Now().UnixNano()) / 1e9 }
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// DetectBindHost picks the tailnet IPv4 when present, else the first
+// non-loopback IPv4, matching the Python default; empty means none found.
+func DetectBindHost() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	var fallback string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ip, _, err := net.ParseCIDR(a.String())
+			if err != nil || ip.To4() == nil {
+				continue
+			}
+			v4 := ip.To4()
+			if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+				return v4.String()
+			}
+			if fallback == "" {
+				fallback = v4.String()
+			}
+		}
+	}
+	return fallback
+}

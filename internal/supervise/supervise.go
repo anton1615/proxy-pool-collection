@@ -28,6 +28,7 @@ type Proc struct {
 	started time.Time
 	waited  bool
 	err     error
+	done    chan struct{}
 }
 
 // Start launches the child with Setpgid so Stop can signal the whole group.
@@ -48,7 +49,7 @@ func Start(spec Spec) (*Proc, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	return &Proc{name: spec.Name, cmd: cmd, log: spec.Log, started: time.Now()}, nil
+	return &Proc{name: spec.Name, cmd: cmd, log: spec.Log, started: time.Now(), done: make(chan struct{})}, nil
 }
 
 // PID returns the child pid (0 before start).
@@ -66,7 +67,16 @@ func (p *Proc) Wait() error {
 	}
 	p.err = p.cmd.Wait()
 	p.waited = true
+	close(p.done)
 	return p.err
+}
+
+// Done is closed once the child has been reaped.
+func (p *Proc) Done() <-chan struct{} {
+	if p == nil {
+		return nil
+	}
+	return p.done
 }
 
 // ExitCode maps the wait result to a shell-like exit code.

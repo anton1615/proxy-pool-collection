@@ -535,3 +535,8 @@ func readHeader(br *bufio.Reader, max int) (string, []byte, error) {
 	}
 	return "", nil, errors.New("header too long")
 }
+
+// Stats returns the accepted and bridged counters since start.
+func (s *Server) Stats() (int64, int64) {
+	return s.accepted.Load(), s.bridged.Load()
+}
