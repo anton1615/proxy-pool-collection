@@ -310,8 +310,13 @@ class RegisterApiAdvertiseTest(unittest.TestCase):
         threading.Thread(target=cls.ctrl.serve_forever, daemon=True).start()
         cls.state = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
         cls.state.close()
+        cls.cooldown = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
+        cls.cooldown.close()
+        cls.alive = os.path.join(tempfile.mkdtemp(), "alive-nodes.json")
         vars = {"SHARED_MIHOMO_API": "http://127.0.0.1:%d" % cls.ctrl.server_address[1],
                 "SHARED_MIHOMO_REG_STATE": cls.state.name,
+                "SHARED_MIHOMO_COOLDOWN_STATE": cls.cooldown.name,
+                "SHARED_MIHOMO_ALIVE_NODES": cls.alive,
                 "SHARED_MIHOMO_ADVERTISE": "proxy.example.test"}
         old = {k: os.environ.get(k) for k in vars}
         os.environ.update(vars)
@@ -333,6 +338,7 @@ class RegisterApiAdvertiseTest(unittest.TestCase):
         cls.srv.shutdown()
         cls.ctrl.shutdown()
         os.unlink(cls.state.name)
+        os.unlink(cls.cooldown.name)
 
     def test_register_answer_names_the_advertised_host(self):
         url = "http://127.0.0.1:%d/register?uid=adv" % self.srv.server_address[1]
