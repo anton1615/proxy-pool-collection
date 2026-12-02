@@ -105,6 +105,12 @@ class VPNGateTest(unittest.TestCase):
         self.assertIn('"%s"' % ("x" * 40), text)
         self.assertNotIn("x" * 41, text)
 
+    def test_name_that_would_break_the_document_answers_the_default(self):
+        for bad in ('a,b', 'q"uote', "back\\slash", "two\nlines"):
+            text = self.mod.render(NODES[:1], TPL, {"name": bad}, ["# h"])
+            self.assertIn('  - name: "VPNGate"', text, repr(bad))
+            self.assertIn('  - "MATCH,VPNGate"', text, repr(bad))
+
     def test_n_bounds(self):
         self.assertEqual(len(self.mod.select(NODES, {"n": "0"})), 1)
         self.assertEqual(len(self.mod.select(NODES, {"n": "5000"})), len(NODES))

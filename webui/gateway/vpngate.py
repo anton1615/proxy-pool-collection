@@ -25,6 +25,7 @@ DOCUMENT = "document"
 NAME_MAX = 40
 N_DEFAULT, N_MAX = 8, 1000
 SORTS = ("score", "clean", "ping", "speed")
+_NAME_BREAKS = re.compile(r'[",\\\r\n]')
 
 
 def _int(value, default=0):
@@ -150,8 +151,16 @@ def _node_name(n):
     return "VG-%s-%s" % (cc, n["ip"])
 
 
+def _group_name(params):
+    """The named select group: it is written as a quoted YAML scalar and as the
+    target of a MATCH rule, so a quote, a backslash, a comma or a newline would
+    break the document; such a name answers the default."""
+    name = (params.get("name") or "")[:NAME_MAX]
+    return name if name and not _NAME_BREAKS.search(name) else "VPNGate"
+
+
 def render(nodes, ovpn, params, header):
-    name = (params.get("name") or "VPNGate")[:NAME_MAX]
+    name = _group_name(params)
     names = [_node_name(n) for n in nodes]
     L = list(header)
     L += ['mixed-port: 7890', 'allow-lan: false', 'bind-address: "*"',
