@@ -48,12 +48,18 @@ def _cooldown_load():
     try:
         with open(COOLDOWN, encoding="utf-8") as fh:
             d = json.load(fh)
-        return d if isinstance(d, dict) else {}
+        if not isinstance(d, dict):
+            return {}
     except FileNotFoundError:
         return {}
     except Exception:
         _log("cooldown state unreadable, starting empty:", COOLDOWN)
         return {}
+    # An earlier build kept {exit ip: until} per uid at this path: those exits stay cooled.
+    for uid, value in d.items():
+        if isinstance(value, dict):
+            d[uid] = [{"target": ip, "ip": ip, "prefix": None, "until": until} for ip, until in value.items()]
+    return d
 
 def _cooldown_prune(d):
     now = time.time()

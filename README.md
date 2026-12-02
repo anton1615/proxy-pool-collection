@@ -206,6 +206,9 @@ Later picks for that uid leave cooled targets, their exit IPs, and their
 network blocks out. A pick that had to ignore the cooldown answers with
 `warning: "cooldown_ignored"`, and a rotate that keeps the node answers
 `warning: "unchanged"`; both values can arrive comma-separated.
+A `cooldown.json` left by an earlier build of this API, `{uid: {exit IP:
+until}}` at the same path, is read as cooled exit IPs and rewritten in this
+shape by the next change.
 
 All responses are JSON. On the gateway host the API binds loopback only and
 answers under the gateway's `/<prefix>/p/vg/api/<route>` shape with the Basic

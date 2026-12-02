@@ -188,6 +188,18 @@ class RegisterApiTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("cd-d", self.cooldown_file())
 
+    def test_cooldown_file_from_the_earlier_build(self):
+        with open(self.cooldown.name, "w", encoding="utf-8") as fh:
+            json.dump({"cd-old": {"1.1.1.1": time.time() + 3600}}, fh)
+        code, reg = self.get("/register?uid=cd-old")
+        self.assertEqual(code, 200)
+        self.assertEqual(reg["node"], "VG-US-2.2.2.2")
+        self.assertNotIn("warning", reg)
+        code, _ = self.get("/cooldown?uid=cd-old&mode=short")
+        self.assertEqual(code, 200)
+        self.assertEqual([sorted(e) for e in self.cooldown_file()["cd-old"]],
+                         [["ip", "prefix", "target", "until"]] * 2)
+
     def test_cooldown_expired_entry_pruned(self):
         self.get("/register?uid=cd-e")
         self.get("/cooldown?uid=cd-e&target=2.2.2.2&mode=short")
