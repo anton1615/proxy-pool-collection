@@ -300,9 +300,11 @@ Then fill in, beyond the secrets:
   `127.0.0.1` once each pool API is bound to loopback (`--api-bind-host` /
   `API_BIND_HOST`); until then they name the pool API's data-plane address.
   The shell that used to answer on the tailnet retires with that move.
-- The shell's config must carry every pool the gateway reads — `foxy`, `urn`,
-  `ws`, and `vg`. A pool the shell does not know makes every `/sub` answer
-  `502` until its config does.
+- The gateway serves every pool by default — `foxy`, `urn`, `ws`, and `vg` —
+  and the shell's config must carry each one it serves. A served pool the
+  shell does not know makes every `/sub` answer `502` until its config does.
+  To retire a pool, leave it out of the gateway's `pools` (for example
+  `["foxy", "urn", "ws"]`) before it leaves the shell's config.
 - `public_host` is your Funnel hostname — the `.ts.net` name that
   `tailscale funnel status` prints, without the scheme. `public_port` is the
   Funnel `--tls-terminated-tcp` port (8443 in the example) that feeds the
@@ -316,7 +318,7 @@ Then fill in, beyond the secrets:
 - The example loopback ports `17878`–`17980` overlap no port the repository
   documents.
   `listener_port_base`–`listener_port_max` must leave one port for every
-  instance of all pools: the example range holds 100, and a host with more
+  instance of the served pools: the example range holds 100, and a host with more
   instances needs a wider one.
 
 ### Cutover: one entry
@@ -392,8 +394,8 @@ the next fetch. After the last instance of a pool goes away, the pool keeps
 its listeners for fifteen minutes, because a pool that restarts reports
 empty before its instances are back; until then the subscription answers
 `502`, and after that the pool's nodes and group disappear. The gateway
-reads four pool ids through
-the shell — `foxy`, `urn`, `ws`, and `vg` — with one node per instance, named
+reads the pools its config names — `foxy`, `urn`, `ws`, and `vg` by default
+— through the shell, with one node per instance, named
 as the pool's own `/sub` names it (`foxyvpn-<uid>`, `urn-<uid>`, `ws-<uid>`,
 `vg-<uid>`), and one group per pool. Rayobyte is not read.
 

@@ -40,9 +40,9 @@ DEAD_INTERVAL = 30        # least seconds between two reconciles a dead report t
 
 
 def fetch(cfg):
-    """Every pool's instances keyed "pool/uid", or None when a pool's status could not be read."""
+    """Every served pool's instances keyed "pool/uid", or None when a pool's status could not be read."""
     fetched = {}
-    for pool in POOLS:
+    for pool in cfg.get("pools", POOLS):
         try:
             found = instances(pool, cfg)
         except (OSError, ValueError, http.client.HTTPException):

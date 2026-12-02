@@ -5,6 +5,7 @@ file under webui/, so the runtime config lives elsewhere.
 """
 import json
 import re
+from .profile import POOLS
 
 KEYS = ("prefix", "vless_uuid", "basic_user", "basic_pass", "age_recipient",
         "shell_url", "public_host", "public_port", "http_port", "relay_port",
@@ -60,6 +61,13 @@ def validate(cfg):
     for key in INT_KEYS:
         if not isinstance(cfg[key], int) or isinstance(cfg[key], bool):
             raise ConfigError("%s must be an integer" % key)
+    # The pools the gateway serves; a config names a subset to retire a pool.
+    pools = cfg.get("pools", list(POOLS))
+    if (not isinstance(pools, list) or not pools
+            or not all(isinstance(pool, str) and pool in POOLS for pool in pools)
+            or len(set(pools)) != len(pools)):
+        raise ConfigError("pools must be a non-empty list of known pool ids, each at most once")
+    cfg["pools"] = list(pools)
     if cfg["listener_port_base"] <= cfg["controller_port"] <= cfg["listener_port_max"]:
         # A listener on the controller's port cannot bind, yet the controller answers its proof.
         raise ConfigError("controller_port must lie outside the listener port range")
