@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 
 	"github.com/anton1615/proxy-pool-collection/internal/foxy"
+	"github.com/anton1615/proxy-pool-collection/internal/genprovider"
+	"github.com/anton1615/proxy-pool-collection/internal/register"
 	"github.com/anton1615/proxy-pool-collection/internal/sanitize"
 )
 
@@ -39,6 +42,10 @@ func main() {
 		fmt.Println("sanitize_scan: clean (first-party zero hits; vendored trees allowlisted)")
 	case "foxy":
 		runFoxy(os.Args[2:])
+	case "register":
+		runRegister(os.Args[2:])
+	case "gen-provider":
+		runGenProvider(os.Args[2:])
 	case "version":
 		fmt.Println(version)
 	default:
@@ -85,7 +92,60 @@ func runFoxy(args []string) {
 	}
 }
 
+func runRegister(args []string) {
+	fs := flag.NewFlagSet("register", flag.ExitOnError)
+	state := fs.String("state", envOr("SHARED_MIHOMO_REG_STATE", "register.json"), "state file")
+	api := fs.String("api", envOr("SHARED_MIHOMO_API", "http://127.0.0.1:7910"), "mihomo controller")
+	bind := fs.String("bind", envOr("SHARED_MIHOMO_REG_BIND", "127.0.0.1"), "API bind")
+	port := fs.Int("port", envInt("SHARED_MIHOMO_REG_PORT", 8095), "API port")
+	base := fs.Int("port-base", envInt("SHARED_MIHOMO_PORT_BASE", 7911), "first proxy port")
+	end := fs.Int("port-end", envInt("SHARED_MIHOMO_PORT_END", 7951), "proxy port end (exclusive)")
+	fs.Parse(args)
+	opt := register.Options{State: *state, API: *api, Bind: *bind, Port: *port,
+		ReqGrace: envFloat("KILL_REQ_GRACE", 30), RespGrace: envFloat("KILL_RESP_GRACE", 15)}
+	for p := *base; p < *end; p++ {
+		opt.Ports = append(opt.Ports, p)
+	}
+	if err := register.New(opt).Run(); err != nil {
+		fmt.Fprintln(os.Stderr, "register:", err)
+		os.Exit(1)
+	}
+}
+
+func runGenProvider(args []string) {
+	fs := flag.NewFlagSet("gen-provider", flag.ExitOnError)
+	opt := genprovider.Defaults()
+	fs.StringVar(&opt.Source, "source", envOr("SHARED_MIHOMO_NODES", opt.Source), "hub node list")
+	fs.StringVar(&opt.Out, "out", envOr("SHARED_MIHOMO_PROVIDER", opt.Out), "provider yaml")
+	fs.StringVar(&opt.API, "api", envOr("SHARED_MIHOMO_API", opt.API), "mihomo controller")
+	fs.StringVar(&opt.OVPN, "ovpn-template", envOr("SHARED_MIHOMO_OVPN_TEMPLATE", opt.OVPN), "openvpn template json")
+	fs.Parse(args)
+	// Always exit 0: a failed hook must not mark the hub unit failed.
+	_ = genprovider.Generate(opt)
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func envInt(key string, def int) int {
+	if v, err := strconv.Atoi(os.Getenv(key)); err == nil {
+		return v
+	}
+	return def
+}
+
+func envFloat(key string, def float64) float64 {
+	if v, err := strconv.ParseFloat(os.Getenv(key), 64); err == nil {
+		return v
+	}
+	return def
+}
+
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: ppc <command>")
-	fmt.Fprintln(os.Stderr, "commands: foxy, sanitize [root], version")
+	fmt.Fprintln(os.Stderr, "commands: foxy, register, gen-provider, sanitize [root], version")
 }
