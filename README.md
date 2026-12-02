@@ -300,9 +300,11 @@ Then fill in, beyond the secrets:
   `127.0.0.1` once each pool API is bound to loopback (`--api-bind-host` /
   `API_BIND_HOST`); until then they name the pool API's data-plane address.
   The shell that used to answer on the tailnet retires with that move.
-- The shell's config must carry every pool the gateway reads — `foxy`, `urn`,
-  `ws`, and `vg`. A pool the shell does not know makes every `/sub` answer
-  `502` until its config does.
+- The gateway serves every pool by default — `foxy`, `urn`, `ws`, and `vg` —
+  and the shell's config must carry each one it serves. A served pool the
+  shell does not know makes every `/sub` answer `502` until its config does.
+  To retire a pool, leave it out of the gateway's `pools` (for example
+  `["foxy", "urn", "ws"]`) before it leaves the shell's config.
 - `public_host` is your Funnel hostname — the `.ts.net` name that
   `tailscale funnel status` prints, without the scheme. `public_port` is the
   Funnel `--tls-terminated-tcp` port (8443 in the example) that feeds the
@@ -316,7 +318,7 @@ Then fill in, beyond the secrets:
 - The example loopback ports `17878`–`17980` overlap no port the repository
   documents.
   `listener_port_base`–`listener_port_max` must leave one port for every
-  instance of all pools: the example range holds 100, and a host with more
+  instance of the served pools: the example range holds 100, and a host with more
   instances needs a wider one.
 
 ### Cutover: one entry

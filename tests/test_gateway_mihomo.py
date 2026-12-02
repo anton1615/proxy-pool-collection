@@ -589,6 +589,19 @@ class ReconcileTest(unittest.TestCase):
         self.assertEqual(self.mgr.listeners, kept)
         self.assertEqual(len(CTRL.reloads), reloads)
 
+    def test_pool_left_out_of_pools_is_never_read(self):
+        # vg is retired: the shell no longer knows it, and the config no longer serves it.
+        answer("foxy", "a")
+        Shell.bodies[profile.POOLS["vg"].status] = None
+        mgr = mihomo.Mihomo(config.validate(dict(self.cfg, pools=["foxy", "urn", "ws"])))
+        self.addCleanup(mgr.close)
+        self.release_ports()
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            self.assertTrue(mgr.reconcile())
+        self.assertEqual(sorted(mgr.listeners), ["foxy/a"])
+        self.assertNotIn("status_unreadable", log.getvalue())
+
     def test_state_directory_and_files_are_private(self):
         state = os.path.join(self.tmp.name, "state")
         self.cfg["state_dir"] = state
