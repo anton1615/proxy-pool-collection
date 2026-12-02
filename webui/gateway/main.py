@@ -5,6 +5,7 @@ mihomo up, start the relay, publish both listeners on Funnel, serve. With
 
 Usage: PPC_GATEWAY_CONFIG=/path/outside/the/checkout python3 webui/gateway/main.py
 """
+import json
 import os
 import signal
 import socket
@@ -42,20 +43,26 @@ def funnel(cfg, run=subprocess.run):
     """Publish both Funnel listeners, or withdraw them once the config turns
     Funnel off. Raises OSError when tailscale refuses a command."""
     http, tcp = "http://127.0.0.1:%d" % cfg["http_port"], "tcp://127.0.0.1:%d" % cfg["relay_port"]
-    listeners = (("--https=%d" % cfg["funnel_https_port"], http),
-                 ("--tls-terminated-tcp=%d" % cfg["public_port"], tcp))
-    for flag, target in listeners:
-        if cfg["funnel"]:
-            command = ["tailscale", "funnel", "--bg", flag, target]
-        else:
-            command = ["tailscale", "funnel", flag, "off"]
-        done = run(command, capture_output=True, text=True)
+    listeners = (("--https=%d" % cfg["funnel_https_port"], "Web", http),
+                 ("--tls-terminated-tcp=%d" % cfg["public_port"], "TCP", tcp))
+
+    def tailscale(*args):
+        done = run(["tailscale"] + list(args), capture_output=True, text=True)
         if done.returncode != 0:
             lines = (done.stderr.strip() or done.stdout.strip()).splitlines()
-            raise OSError("tailscale refused '%s %s': %s" % (
-                flag, target if cfg["funnel"] else "off",
-                lines[-1] if lines else "exit %d" % done.returncode))
+            raise OSError("tailscale refused '%s': %s" % (
+                " ".join(args), lines[-1] if lines else "exit %d" % done.returncode))
+        return done.stdout
 
+    if cfg["funnel"]:
+        for flag, _, target in listeners:
+            tailscale("funnel", "--bg", flag, target)
+        return
+    # tailscale refuses to turn off a listener that is already down, so ask first.
+    served = json.loads(tailscale("serve", "status", "--json"))
+    for flag, kind, _ in listeners:
+        if any(key.endswith(":%s" % flag.split("=")[1]) for key in served.get(kind) or {}):
+            tailscale("funnel", flag, "off")
 
 def _interrupt(signum, frame):
     raise KeyboardInterrupt

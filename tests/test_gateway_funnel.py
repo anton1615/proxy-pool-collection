@@ -13,10 +13,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "webui"))
 
 from gateway import config, main  # noqa: E402
 
+STATUS = ["tailscale", "serve", "status", "--json"]
 PUBLISH = [["tailscale", "funnel", "--bg", "--https=10000", "http://127.0.0.1:17878"],
            ["tailscale", "funnel", "--bg", "--tls-terminated-tcp=8443", "tcp://127.0.0.1:17879"]]
 WITHDRAW = [["tailscale", "funnel", "--https=443", "off"],
             ["tailscale", "funnel", "--tls-terminated-tcp=8443", "off"]]
+BOTH_UP = json.dumps({"Web": {"gateway.test:443": {}}, "TCP": {"gateway.test:8443": {}}})
+NOTHING_UP = json.dumps({"Web": {}, "TCP": {}})
 
 
 def make_config(**overrides):
@@ -46,18 +49,24 @@ def make_config(**overrides):
     return config.validate(cfg)
 
 
-def recorder(answer):
-    """A stand-in for subprocess.run that notes each command and answers `answer`."""
+def recorder(stdout):
+    """A stand-in for subprocess.run that notes each command and answers 0 with `stdout`."""
     commands = []
 
     def run(command, **options):
         commands.append(command)
-        return answer(command)
+        return subprocess.CompletedProcess(command, 0, stdout, "")
     return commands, run
 
 
-def accepted(command):
-    return subprocess.CompletedProcess(command, 0, "", "")
+def refusing(stdout):
+    """Like recorder, but every command fails with tailscale's last line on stderr."""
+    commands = []
+
+    def run(command, **options):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 1, stdout, "Access denied: not the operator\n")
+    return commands, run
 
 
 class FunnelSwitchTest(unittest.TestCase):
@@ -83,24 +92,40 @@ class FunnelSwitchTest(unittest.TestCase):
                     make_config(**overrides)
 
     def test_on_publishes_both_listeners(self):
-        commands, run = recorder(accepted)
+        commands, run = recorder(BOTH_UP)
         main.funnel(make_config(funnel_https_port=10000), run)
         self.assertEqual(commands, PUBLISH)
 
-    def test_off_withdraws_both_listeners(self):
-        commands, run = recorder(accepted)
+    def test_off_withdraws_the_listeners_that_are_up(self):
+        commands, run = recorder(BOTH_UP)
         main.funnel(make_config(funnel=False), run)
-        self.assertEqual(commands, WITHDRAW)
+        self.assertEqual(commands, [STATUS] + WITHDRAW)
 
-    def test_refusal_names_the_listener_and_stops_the_gateway(self):
-        def refused(command):
-            return subprocess.CompletedProcess(command, 1, "", "Access denied: not the operator\n")
-        commands, run = recorder(refused)
+    def test_off_again_turns_off_nothing_twice(self):
+        # tailscale refuses `off` for a listener that is already down.
+        commands, run = recorder(NOTHING_UP)
+        main.funnel(make_config(funnel=False), run)
+        self.assertEqual(commands, [STATUS])
+
+    def test_off_leaves_listeners_on_other_ports_alone(self):
+        other = json.dumps({"Web": {"gateway.test:10000": {}}, "TCP": {"gateway.test:10000": {}}})
+        commands, run = recorder(other)
+        main.funnel(make_config(funnel=False), run)
+        self.assertEqual(commands, [STATUS])
+
+    def test_refusal_names_the_command_and_stops_the_gateway(self):
+        commands, run = refusing(BOTH_UP)
+        with self.assertRaises(OSError) as refused_by:
+            main.funnel(make_config(funnel_https_port=10000), run)
+        self.assertEqual(commands, PUBLISH[:1], "the second command never ran")
+        self.assertIn("'funnel --bg --https=10000 http://127.0.0.1:17878'", str(refused_by.exception))
+        self.assertIn("Access denied: not the operator", str(refused_by.exception))
+
+        commands, run = refusing(BOTH_UP)
         with self.assertRaises(OSError) as refused_by:
             main.funnel(make_config(funnel=False), run)
-        self.assertEqual(commands, WITHDRAW[:1], "the second command never ran")
-        self.assertIn("'--https=443 off'", str(refused_by.exception))
-        self.assertIn("Access denied: not the operator", str(refused_by.exception))
+        self.assertEqual(commands, [STATUS])
+        self.assertIn("'serve status --json'", str(refused_by.exception))
 
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "config.json")

@@ -363,7 +363,9 @@ tailscale funnel --bg --tls-terminated-tcp=8443 tcp://127.0.0.1:17879
 
 With `funnel: true` these two run at every start; `--bg` keeps both
 listeners across reboots and `tailscale down` / `up`. With `funnel: false`
-their `off` forms run instead:
+the gateway reads `tailscale serve status --json` and turns off each of the
+two that is still up; one already down is left alone, since tailscale
+refuses its `off`:
 
 ```bash
 tailscale funnel --https=443 off
@@ -381,9 +383,12 @@ tailscale funnel status    # lists nothing
   keep 443.
 
 A `tailscale` command that fails stops the gateway before it serves, with
-the command and tailscale's last line in its log. `tailscale funnel reset`
-clears the whole Funnel configuration at once, other services' listeners
-included.
+the command and tailscale's last line in its log. Once the TCP listener is
+off, `tailscale funnel status` may still print `funnel=on for
+<hostname>:8443, but no serve config`: tailscale keeps that flag and
+forwards nothing. Leave it. `tailscale funnel reset` and the bare
+`tailscale funnel off` do clear it, by removing every serve configuration
+on the node, other services' included.
 
 Funnel is in beta and its CLI changed in 1.52; the
 [`tailscale funnel` reference][ts-funnel-cli] is authoritative for these
