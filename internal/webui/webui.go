@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -129,9 +130,10 @@ func joinHostPort(host string, port int) string {
 
 func (s *Server) allowed(cfg *Config, r *http.Request) bool {
 	host := r.Host
-	if i := strings.LastIndex(host, ":"); i > 0 && !strings.Contains(host[i:], "]") {
-		host = host[:i]
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
 	}
+	host = strings.Trim(host, "[]")
 	allowed := cfg.HostAllowlist
 	if len(allowed) == 0 {
 		allowed = []string{cfg.Listen}

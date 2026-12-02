@@ -74,9 +74,35 @@ func TestRenderParity(t *testing.T) {
 	if err := json.Unmarshal([]byte(fixtureTpl), &tpl); err != nil {
 		t.Fatal(err)
 	}
-	got := Render(Clean(doc.Nodes), tpl)
+	got := Render(Clean(doc.Nodes), tpl, nil)
 	if got != wantYAML {
 		t.Fatalf("render mismatch:\n--- got ---\n%s\n--- want ---\n%s", got, wantYAML)
+	}
+}
+
+func TestRenderGPNeedsConfig(t *testing.T) {
+	raw := []json.RawMessage{
+		[]byte(`{"ip":"9.9.9.9","p":443,"k":"g","sc":5,"r":5,"cc":"de","f":"00"}`),
+		[]byte(`{"ip":"9.9.9.10","p":443,"k":"g","sc":5,"r":5,"cc":"de","f":"00"}`),
+	}
+	tpl := Template{Cipher: "AES-128-CBC", Auth: "SHA1"}
+	if got := Render(Clean(raw), tpl, nil); strings.Contains(got, "9.9.9.9") {
+		t.Fatalf("gp node without config must be dropped: %q", got)
+	}
+	gp := &GPCfg{CA: "GP-CA", Username: "u", Password: "p"}
+	got := Render(Clean(raw), tpl, gp)
+	for _, want := range []string{"proto: udp", "username: u", "password: p", "GP-CA"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("gp render missing %q: %s", want, got)
+		}
+	}
+	for _, unwanted := range []string{"cert:", "key:"} {
+		if strings.Contains(got, unwanted) {
+			t.Fatalf("gp render must omit %q: %s", unwanted, got)
+		}
+	}
+	if strings.Count(got, "name: VG-DE-9.9.9.9") != 1 {
+		t.Fatalf("dedup across gp nodes failed:\n%s", got)
 	}
 }
 

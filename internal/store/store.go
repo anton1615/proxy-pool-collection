@@ -4,22 +4,30 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	_ "modernc.org/sqlite"
 )
 
 // DB owns one sqlite handle and runs every operation on its goroutine.
 type DB struct {
-	path string
-	db   *sql.DB
-	req  chan request
-	stop chan struct{}
-	done chan struct{}
+	path   string
+	db     *sql.DB
+	req    chan request
+	stop   chan struct{}
+	done   chan struct{}
+	once   sync.Once
+	closed atomic.Bool
 }
+
+// ErrClosed is returned by Do after Close.
+var ErrClosed = errors.New("store: closed")
 
 type request struct {
 	fn   func(*sql.DB) error
@@ -65,13 +73,18 @@ func (d *DB) loop() {
 	}
 }
 
-// Do runs fn on the store goroutine.
+// Do runs fn on the store goroutine. A Close that wins the race returns
+// ErrClosed instead of blocking the caller forever.
 func (d *DB) Do(fn func(*sql.DB) error) error {
-	if d == nil || d.db == nil {
-		return fmt.Errorf("store: closed")
+	if d == nil || d.closed.Load() {
+		return ErrClosed
 	}
 	resp := make(chan error, 1)
-	d.req <- request{fn: fn, resp: resp}
+	select {
+	case d.req <- request{fn: fn, resp: resp}:
+	case <-d.stop:
+		return ErrClosed
+	}
 	return <-resp
 }
 
@@ -102,15 +115,21 @@ func (d *DB) NextPort(key string, base int) (int, error) {
 	return out, err
 }
 
-// Close drains and closes the handle.
+// Close stops the goroutine and closes the handle. Safe to call twice.
 func (d *DB) Close() error {
-	if d == nil || d.db == nil {
+	if d == nil {
 		return nil
 	}
-	close(d.stop)
-	<-d.done
-	err := d.db.Close()
-	d.db = nil
+	var err error
+	d.once.Do(func() {
+		d.closed.Store(true)
+		close(d.stop)
+		<-d.done
+		if d.db != nil {
+			err = d.db.Close()
+			d.db = nil
+		}
+	})
 	return err
 }
 

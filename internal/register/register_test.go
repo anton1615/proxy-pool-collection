@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -45,7 +46,7 @@ func (s *stubCtrl) handler() http.Handler {
 
 func newTestServer(t *testing.T) (*Server, string) {
 	t.Helper()
-	ctrl := &stubCtrl{alive: []string{"VG-JP-1", "VG-US-2"}}
+	ctrl := &stubCtrl{alive: []string{"VG-JP-1.2.3.4", "VG-US-1.2.3.5"}}
 	srv := httptest.NewServer(ctrl.handler())
 	t.Cleanup(srv.Close)
 	state := filepath.Join(t.TempDir(), "register.json")
@@ -112,6 +113,97 @@ func TestUIDRequiredAndExhaustion(t *testing.T) {
 	code, body := call(s, "/register?uid=c")
 	if code != 503 || body["error"] != "all ports taken" {
 		t.Fatalf("exhaustion code=%d body=%v", code, body)
+	}
+}
+
+func TestCooldownExcludesExitIP(t *testing.T) {
+	s, _ := newTestServer(t)
+	code, body := call(s, "/register?uid=a")
+	if code != 200 {
+		t.Fatalf("register code=%d body=%v", code, body)
+	}
+	first := body["node"].(string)
+	code, body = call(s, "/cooldown?uid=a&mode=short")
+	if code != 200 || body["target"] != first {
+		t.Fatalf("cooldown code=%d body=%v", code, body)
+	}
+	if body["cidr"] != nil {
+		t.Fatalf("cidr without param must be null: %v", body["cidr"])
+	}
+	_, body = call(s, "/rotate?uid=a")
+	if body["node"] == first {
+		t.Fatalf("rotate picked cooled node %v", body["node"])
+	}
+	_, body = call(s, "/rotate?uid=a")
+	if body["node"] == first {
+		t.Fatalf("cooled node came back: %v", body["node"])
+	}
+	if body["warning"] != "unchanged" {
+		t.Fatalf("same-node rotate must warn unchanged: %v", body["warning"])
+	}
+}
+
+func TestCooldownIgnoredWhenAllCooled(t *testing.T) {
+	s, _ := newTestServer(t)
+	call(s, "/register?uid=a")
+	for _, target := range []string{"VG-JP-1.2.3.4", "VG-US-1.2.3.5"} {
+		call(s, "/cooldown?uid=a&mode=short&target="+target)
+	}
+	_, body := call(s, "/rotate?uid=a")
+	if !strings.Contains(body["warning"].(string), "cooldown_ignored") {
+		t.Fatalf("warning=%v", body["warning"])
+	}
+}
+
+func TestCooldownValidation(t *testing.T) {
+	s, _ := newTestServer(t)
+	call(s, "/register?uid=a")
+	for path, want := range map[string]string{
+		"/cooldown?uid=a&mode=week":          "mode must be short or long",
+		"/cooldown?uid=a&mode=short&cidr=33": "cidr must be 1..32",
+		"/cooldown?uid=a&mode=short&cidr=x":  "cidr must be 1..32",
+		"/cooldown?uid=zz&mode=short":        "not registered",
+		"/register?uid=b&scope=nope":         "scope must be global",
+	} {
+		code, body := call(s, path)
+		if code != 400 && code != 404 || body["error"] != want {
+			t.Fatalf("%s code=%d body=%v want %q", path, code, body, want)
+		}
+	}
+}
+
+func TestCooldownLegacyAndCIDR(t *testing.T) {
+	s, state := newTestServer(t)
+	call(s, "/register?uid=a")
+	cdPath := s.opt.Cooldown
+	until := float64(1 << 40)
+	os.WriteFile(cdPath, []byte(`{"a":{"VG-JP-1.2.3.4": `+strconv.FormatFloat(until, 'f', 0, 64)+`}}`), 0o600)
+	if got := s.cooldownFilter("a", []string{"VG-JP-1.2.3.4", "VG-US-1.2.3.5"}); len(got) != 1 || got[0] != "VG-US-1.2.3.5" {
+		t.Fatalf("legacy filter=%v", got)
+	}
+	_ = state
+	code, body := call(s, "/cooldown?uid=a&mode=long&target=VG-US-1.2.3.5&cidr=24")
+	if code != 200 || body["cidr"].(float64) != 24 {
+		t.Fatalf("cidr cooldown code=%d body=%v", code, body)
+	}
+	if got := s.cooldownFilter("a", []string{"VG-US-1.2.3.9", "VG-US-1.2.4.1"}); len(got) != 1 || got[0] != "VG-US-1.2.4.1" {
+		t.Fatalf("cidr filter=%v", got)
+	}
+}
+
+func TestAliveFileNarrows(t *testing.T) {
+	s, _ := newTestServer(t)
+	alive := filepath.Join(t.TempDir(), "alive.json")
+	os.WriteFile(alive, []byte(`{"nodes":[{"ip":"1.2.3.5"}]}`), 0o600)
+	s.opt.AliveNodes = alive
+	for i := 0; i < 2; i++ {
+		code, body := call(s, "/register?uid=u"+strconv.Itoa(i))
+		if code != 200 {
+			t.Fatalf("code=%d body=%v", code, body)
+		}
+		if body["node"] != "VG-US-1.2.3.5" {
+			t.Fatalf("alive narrowing picked %v", body["node"])
+		}
 	}
 }
 

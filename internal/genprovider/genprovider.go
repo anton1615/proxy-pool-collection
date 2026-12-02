@@ -20,11 +20,22 @@ import (
 // Options carry the Python env defaults.
 type Options struct {
 	Source  string
+	GPCfg   string
 	Out     string
 	API     string
 	OVPN    string
 	LogSink func(string)
 	HTTP    *http.Client
+}
+
+// GPCfg is the shared OpenVPN config for giamping nodes.
+type GPCfg struct {
+	CA       string `json:"ca"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Proto    string `json:"proto"`
+	Cipher   string `json:"cipher"`
+	Auth     string `json:"auth"`
 }
 
 // Node is one sanitized hub entry kept into the provider.
@@ -88,7 +99,7 @@ func Clean(raw []json.RawMessage) []Node {
 		if !ipRe.MatchString(n.IP) {
 			continue
 		}
-		if n.K != "t" && n.K != "u" {
+		if n.K != "t" && n.K != "u" && n.K != "g" {
 			continue
 		}
 		risk, okRisk := intField(n.R)
@@ -150,18 +161,41 @@ type Template struct {
 }
 
 // Render produces the provider YAML line-for-line like the Python script.
-func Render(nodes []Node, ovpn Template) string {
+func Render(nodes []Node, ovpn Template, gp *GPCfg) string {
 	var b strings.Builder
 	b.WriteString("proxies:")
 	for _, n := range nodes {
-		proto := "udp"
-		if n.Kind == "t" {
-			proto = "tcp"
+		if n.Kind == "g" && gp == nil {
+			// shortcut: Python leaves a broken partial entry when the gp
+			// config is missing; drop the node instead (recorded diff).
+			continue
 		}
+		kind := map[string]string{"t": "tcp", "u": "udp", "g": "gp"}[n.Kind]
 		b.WriteString("\n  - name: VG-" + n.CC + "-" + n.IP)
 		b.WriteString("\n    type: openvpn")
 		b.WriteString("\n    server: " + n.IP)
 		b.WriteString("\n    port: " + strconv.Itoa(n.Port))
+		if n.Kind == "g" {
+			proto := gp.Proto
+			if proto == "" {
+				proto = "udp"
+			}
+			b.WriteString("\n    proto: " + proto)
+			b.WriteString("\n    udp: true")
+			b.WriteString(fmt.Sprintf("\n    # %s sc=%d risk=%d ping=%v speed=%vMbps",
+				kind, n.Sc, n.Risk, n.PI, n.SP))
+			b.WriteString("\n    cipher: " + orDefault(gp.Cipher, ovpn.Cipher))
+			b.WriteString("\n    auth: " + orDefault(gp.Auth, ovpn.Auth))
+			b.WriteString("\n    mtu: 1100\n    ping: 10")
+			writeBlock(&b, "ca", gp.CA)
+			b.WriteString("\n    username: " + gp.Username)
+			b.WriteString("\n    password: " + gp.Password)
+			continue
+		}
+		proto := "udp"
+		if n.Kind == "t" {
+			proto = "tcp"
+		}
 		b.WriteString("\n    proto: " + proto)
 		b.WriteString("\n    udp: true")
 		b.WriteString(fmt.Sprintf("\n    # %s sc=%d risk=%d ping=%v speed=%vMbps",
@@ -183,6 +217,13 @@ func Render(nodes []Node, ovpn Template) string {
 		writeBlock(&b, "key", ovpn.Key)
 	}
 	return b.String() + "\n"
+}
+
+func orDefault(v, def string) string {
+	if v != "" {
+		return v
+	}
+	return def
 }
 
 func writeBlock(b *strings.Builder, name, text string) {
@@ -212,7 +253,8 @@ func Generate(opt Options) error {
 		warn(opt, "provider generation failed ("+err.Error()+"); keeping previous file")
 		return nil
 	}
-	if err := atomicWrite(opt.Out, Render(nodes, tpl)); err != nil {
+	gp := loadGP(opt)
+	if err := atomicWrite(opt.Out, Render(nodes, tpl, gp)); err != nil {
 		warn(opt, "provider generation failed ("+err.Error()+"); keeping previous file")
 		return nil
 	}
@@ -233,6 +275,26 @@ func loadClean(path string) ([]Node, error) {
 		return nil, err
 	}
 	return Clean(doc.Nodes), nil
+}
+
+// loadGP returns nil and warns when the shared gp config is absent or partial.
+func loadGP(opt Options) *GPCfg {
+	if opt.GPCfg == "" {
+		warn(opt, "gp config not configured, dropping gp nodes")
+		return nil
+	}
+	data, err := os.ReadFile(opt.GPCfg)
+	if err != nil {
+		warn(opt, "gp config unreadable ("+err.Error()+"), dropping gp nodes")
+		return nil
+	}
+	var gp GPCfg
+	if err := json.Unmarshal(data, &gp); err != nil || gp.CA == "" ||
+		gp.Username == "" || gp.Password == "" {
+		warn(opt, "gp config incomplete, dropping gp nodes")
+		return nil
+	}
+	return &gp
 }
 
 func loadTemplate(path string) (Template, error) {

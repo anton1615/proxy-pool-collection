@@ -51,3 +51,19 @@ func TestUrnSchemaHasNetworkColumns(t *testing.T) {
 		t.Fatalf("insert urn account: %v", err)
 	}
 }
+
+func TestDoAfterCloseReturnsClosed(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "db.sqlite"), FoxySchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+	if err := db.Do(func(*sql.DB) error { return nil }); err != ErrClosed {
+		t.Fatalf("Do after close = %v, want ErrClosed", err)
+	}
+}

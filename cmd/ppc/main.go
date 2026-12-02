@@ -134,6 +134,7 @@ func runGenProvider(args []string) {
 	fs.StringVar(&opt.Out, "out", envOr("SHARED_MIHOMO_PROVIDER", opt.Out), "provider yaml")
 	fs.StringVar(&opt.API, "api", envOr("SHARED_MIHOMO_API", opt.API), "mihomo controller")
 	fs.StringVar(&opt.OVPN, "ovpn-template", envOr("SHARED_MIHOMO_OVPN_TEMPLATE", opt.OVPN), "openvpn template json")
+	fs.StringVar(&opt.GPCfg, "gp-config", envOr("SHARED_MIHOMO_GPCFG", opt.GPCfg), "giamping shared config (SHARED_MIHOMO_GPCFG)")
 	fs.Parse(args)
 	// Always exit 0: a failed hook must not mark the hub unit failed.
 	_ = genprovider.Generate(opt)

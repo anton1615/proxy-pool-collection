@@ -20,14 +20,24 @@ import (
 
 // Options carry the Python env defaults.
 type Options struct {
-	State     string
-	API       string
-	APIHost   string
-	Ports     []int
-	Bind      string
-	Port      int
-	ReqGrace  float64
-	RespGrace float64
+	State      string
+	Cooldown   string
+	AliveNodes string
+	API        string
+	APIHost    string
+	Ports      []int
+	Bind       string
+	Port       int
+	ReqGrace   float64
+	RespGrace  float64
+}
+
+// Entry is one cooldown record for a uid.
+type Entry struct {
+	Target string  `json:"target"`
+	IP     string  `json:"ip"`
+	Prefix *int    `json:"prefix"`
+	Until  float64 `json:"until"`
 }
 
 // Client is one registered uid.
@@ -64,6 +74,12 @@ func New(opt Options) *Server {
 	}
 	if opt.APIHost == "" {
 		opt.APIHost = strings.SplitN(strings.TrimPrefix(opt.API, "http://"), ":", 2)[0]
+	}
+	if opt.Cooldown == "" {
+		opt.Cooldown = strings.Replace(opt.State, ".json", ".cooldown.json", 1)
+	}
+	if opt.AliveNodes == "" {
+		opt.AliveNodes = "/var/lib/vpngate-hub/publish/alive-nodes.json"
 	}
 	if len(opt.Ports) == 0 {
 		opt.Ports = rangeInts(7911, 7951)
@@ -203,10 +219,174 @@ func (s *Server) nodeNames() ([]string, error) {
 	return out, nil
 }
 
-func (s *Server) pin(port int, name string, aliveOnly bool) (string, error) {
+func (s *Server) exitIP(name string) string {
+	ip := name
+	if i := strings.LastIndex(name, "-"); i >= 0 {
+		ip = name[i+1:]
+	}
+	parts := strings.Split(ip, ".")
+	if len(parts) != 4 {
+		return ""
+	}
+	for _, part := range parts {
+		if part == "" {
+			return ""
+		}
+		for _, c := range part {
+			if c < '0' || c > '9' {
+				return ""
+			}
+		}
+	}
+	return ip
+}
+
+func (s *Server) aliveIPs() map[string]bool {
+	data, err := os.ReadFile(s.opt.AliveNodes)
+	if err != nil {
+		if os.IsNotExist(err) {
+			s.log("alive file missing, using every alive node:", s.opt.AliveNodes)
+		} else {
+			s.log("alive file unreadable, using every alive node:", s.opt.AliveNodes, err)
+		}
+		return nil
+	}
+	var doc struct {
+		Nodes []struct {
+			IP string `json:"ip"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		s.log("alive file unreadable, using every alive node:", s.opt.AliveNodes, err)
+		return nil
+	}
+	out := map[string]bool{}
+	for _, n := range doc.Nodes {
+		if n.IP != "" {
+			out[n.IP] = true
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (s *Server) loadCooldown() map[string][]Entry {
+	out := map[string][]Entry{}
+	data, err := os.ReadFile(s.opt.Cooldown)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			s.log("cooldown state unreadable, starting empty:", s.opt.Cooldown)
+		}
+		return out
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		s.log("cooldown state unreadable, starting empty:", s.opt.Cooldown)
+		return out
+	}
+	for uid, item := range raw {
+		var list []Entry
+		if err := json.Unmarshal(item, &list); err == nil {
+			out[uid] = list
+			continue
+		}
+		// An earlier build kept {exit ip: until} per uid at this path.
+		var legacy map[string]float64
+		if err := json.Unmarshal(item, &legacy); err == nil {
+			entries := make([]Entry, 0, len(legacy))
+			for ip, until := range legacy {
+				entries = append(entries, Entry{Target: ip, IP: ip, Until: until})
+			}
+			out[uid] = entries
+		}
+	}
+	return out
+}
+
+func pruneCooldown(d map[string][]Entry, now float64) map[string][]Entry {
+	for uid, list := range d {
+		live := list[:0]
+		for _, e := range list {
+			if e.Until > now {
+				live = append(live, e)
+			}
+		}
+		if len(live) > 0 {
+			d[uid] = live
+		} else {
+			delete(d, uid)
+		}
+	}
+	return d
+}
+
+func (s *Server) saveCooldown(d map[string][]Entry) error {
+	data, err := json.MarshalIndent(d, "", " ")
+	if err != nil {
+		return err
+	}
+	tmp := s.opt.Cooldown + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.opt.Cooldown)
+}
+
+// cooldownFilter drops targets, exit IPs and CIDR blocks still cooling for uid.
+func (s *Server) cooldownFilter(uid string, names []string) []string {
+	d := pruneCooldown(s.loadCooldown(), float64(s.now().UnixNano())/1e9)
+	entries := d[uid]
+	if len(entries) == 0 {
+		return names
+	}
+	targets := map[string]bool{}
+	targetIPs := map[string]bool{}
+	var blocks []*net.IPNet
+	for _, e := range entries {
+		targets[e.Target] = true
+		if e.IP != "" && e.Prefix != nil {
+			if _, block, err := net.ParseCIDR(fmt.Sprintf("%s/%d", e.IP, *e.Prefix)); err == nil {
+				blocks = append(blocks, block)
+			}
+		}
+		if ip := net.ParseIP(e.Target); ip != nil {
+			targetIPs[ip.String()] = true
+		}
+	}
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		if targets[n] {
+			continue
+		}
+		ip := s.exitIP(n)
+		if ip == "" {
+			out = append(out, n)
+			continue
+		}
+		if targetIPs[ip] {
+			continue
+		}
+		blocked := false
+		parsed := net.ParseIP(ip)
+		for _, b := range blocks {
+			if parsed != nil && b.Contains(parsed) {
+				blocked = true
+				break
+			}
+		}
+		if !blocked {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func (s *Server) pin(port int, uid, name, scope string, aliveOnly bool) (string, string, error) {
 	nodes, err := s.nodes()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	names := make([]string, 0, len(nodes))
 	alive := make([]string, 0, len(nodes))
@@ -220,7 +400,7 @@ func (s *Server) pin(port int, name string, aliveOnly bool) (string, error) {
 	if len(alive) == 0 {
 		alive = names
 	}
-	var pick string
+	var pick, warning string
 	if name != "" {
 		pick = name
 		found := false
@@ -231,18 +411,41 @@ func (s *Server) pin(port int, name string, aliveOnly bool) (string, error) {
 			}
 		}
 		if !found {
-			return "", fmt.Errorf("node not exist: %s", name)
+			return "", "", fmt.Errorf("node not exist: %s", name)
 		}
 	} else {
 		if len(alive) == 0 {
-			return "", errors.New("no provider nodes")
+			return "", "", errors.New("no provider nodes")
+		}
+		if scope != "global" {
+			if aliveIPs := s.aliveIPs(); aliveIPs != nil {
+				narrowed := make([]string, 0, len(alive))
+				for _, n := range alive {
+					if aliveIPs[s.exitIP(n)] {
+						narrowed = append(narrowed, n)
+					}
+				}
+				if len(narrowed) > 0 {
+					alive = narrowed
+				} else {
+					s.log("alive file leaves no candidate, using every alive node")
+				}
+			}
+		}
+		if uid != "" {
+			allowed := s.cooldownFilter(uid, alive)
+			if len(allowed) == 0 {
+				allowed = alive
+				warning = "cooldown_ignored"
+			}
+			alive = allowed
 		}
 		pick = alive[s.rand.IntN(len(alive))]
 	}
 	if _, err := s.ctrl("/proxies/p"+strconv.Itoa(port), map[string]any{"name": pick}, ""); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return pick, nil
+	return pick, warning, nil
 }
 
 func isTrue(v any) bool {
@@ -375,12 +578,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		switch r.URL.Path {
+		case "/cooldown":
+			s.cooldown(w, uid, q)
 		case "/register":
-			s.register(w, uid)
+			if !s.scopeOK(q.Get("scope")) {
+				s.send(w, 400, map[string]any{"error": "scope must be global"})
+				return
+			}
+			s.register(w, uid, q.Get("scope"))
 		case "/rotate":
-			s.rotate(w, uid)
+			s.rotate(w, uid, q.Get("scope"))
 		case "/node":
-			s.pinNode(w, uid, q.Get("name"))
+			s.pinNode(w, uid, q.Get("name"), q.Get("scope"))
 		case "/delete":
 			s.delete(w, uid)
 		default:
@@ -389,7 +598,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) register(w http.ResponseWriter, uid string) {
+func (s *Server) scopeOK(scope string) bool {
+	return scope == "" || scope == "global"
+}
+
+func (s *Server) register(w http.ResponseWriter, uid, scope string) {
 	if c, ok := s.state[uid]; ok {
 		s.send(w, 200, map[string]any{"uid": uid, "port": c.Port,
 			"note": "already registered", "proxy": s.proxyAddr(c.Port)})
@@ -410,7 +623,7 @@ func (s *Server) register(w http.ResponseWriter, uid string) {
 		return
 	}
 	port := free[s.rand.IntN(len(free))]
-	node, err := s.pin(port, "", true)
+	node, warning, err := s.pin(port, uid, "", scope, true)
 	if err != nil {
 		s.send(w, 404, map[string]any{"error": err.Error()})
 		return
@@ -418,17 +631,26 @@ func (s *Server) register(w http.ResponseWriter, uid string) {
 	s.state[uid] = Client{Port: port, Node: node, Added: float64(s.now().UnixNano()) / 1e9}
 	_ = s.save()
 	s.log(fmt.Sprintf("%s: -> port %d, node %s", uid, port, node))
-	s.send(w, 200, map[string]any{"uid": uid, "port": port, "node": node,
-		"proxy": s.proxyAddr(port), "controller": s.opt.API})
+	body := map[string]any{"uid": uid, "port": port, "node": node,
+		"proxy": s.proxyAddr(port), "controller": s.opt.API}
+	if warning != "" {
+		body["warning"] = warning
+	}
+	s.send(w, 200, body)
 }
 
-func (s *Server) rotate(w http.ResponseWriter, uid string) {
+func (s *Server) rotate(w http.ResponseWriter, uid, scope string) {
+	if !s.scopeOK(scope) {
+		s.send(w, 400, map[string]any{"error": "scope must be global"})
+		return
+	}
 	c, ok := s.state[uid]
 	if !ok {
 		s.notRegistered(w, uid)
 		return
 	}
-	node, err := s.pin(c.Port, "", true)
+	prev := c.Node
+	node, warning, err := s.pin(c.Port, uid, "", scope, true)
 	if err != nil {
 		s.send(w, 404, map[string]any{"error": err.Error()})
 		return
@@ -438,17 +660,32 @@ func (s *Server) rotate(w http.ResponseWriter, uid string) {
 	_ = s.save()
 	s.log(fmt.Sprintf("%s: rotate -> %s", uid, node))
 	killed := s.killIdle(c.Port)
-	s.send(w, 200, map[string]any{"uid": uid, "port": c.Port, "node": node,
-		"killed_idle_conns": killed})
+	body := map[string]any{"uid": uid, "port": c.Port, "node": node,
+		"killed_idle_conns": killed}
+	var warns []string
+	if warning != "" {
+		warns = append(warns, warning)
+	}
+	if node == prev {
+		warns = append(warns, "unchanged")
+	}
+	if len(warns) > 0 {
+		body["warning"] = strings.Join(warns, ",")
+	}
+	s.send(w, 200, body)
 }
 
-func (s *Server) pinNode(w http.ResponseWriter, uid, name string) {
+func (s *Server) pinNode(w http.ResponseWriter, uid, name, scope string) {
+	if !s.scopeOK(scope) {
+		s.send(w, 400, map[string]any{"error": "scope must be global"})
+		return
+	}
 	c, ok := s.state[uid]
 	if !ok {
 		s.notRegistered(w, uid)
 		return
 	}
-	node, err := s.pin(c.Port, name, true)
+	node, _, err := s.pin(c.Port, uid, name, scope, true)
 	if err != nil {
 		s.send(w, 404, map[string]any{"error": err.Error()})
 		return
@@ -469,6 +706,72 @@ func (s *Server) delete(w http.ResponseWriter, uid string) {
 	_ = s.save()
 	s.log(uid + ": deleted")
 	s.send(w, 200, map[string]any{"deleted": true})
+}
+
+// cooldown records an exit-IP cooldown for uid; mode short=1h, long=24h.
+func (s *Server) cooldown(w http.ResponseWriter, uid string, q map[string][]string) {
+	get := func(k string) string {
+		if v := q[k]; len(v) > 0 {
+			return v[0]
+		}
+		return ""
+	}
+	mode := get("mode")
+	if mode != "short" && mode != "long" {
+		s.send(w, 400, map[string]any{"error": "mode must be short or long"})
+		return
+	}
+	var prefix *int
+	if raw := get("cidr"); raw != "" || hasKey(q, "cidr") {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			n = 0
+		}
+		if n < 1 || n > 32 {
+			s.send(w, 400, map[string]any{"error": "cidr must be 1..32"})
+			return
+		}
+		prefix = &n
+	}
+	target := get("target")
+	if target == "" {
+		target = s.state[uid].Node
+	}
+	if target == "" {
+		s.send(w, 404, map[string]any{"error": "not registered", "uid": uid})
+		return
+	}
+	ip := s.exitIP(target)
+	now := float64(s.now().UnixNano()) / 1e9
+	until := now + 3600
+	if mode == "long" {
+		until = now + 86400
+	}
+	d := s.loadCooldown()
+	entries := make([]Entry, 0, len(d[uid])+1)
+	for _, e := range d[uid] {
+		if e.Target != target {
+			entries = append(entries, e)
+		}
+	}
+	if ip == "" {
+		prefix = nil
+	}
+	entries = append(entries, Entry{Target: target, IP: ip, Prefix: prefix, Until: until})
+	d[uid] = entries
+	d = pruneCooldown(d, now)
+	_ = s.saveCooldown(d)
+	var cidr any
+	if ip != "" && prefix != nil {
+		cidr = *prefix
+	}
+	s.send(w, 200, map[string]any{"uid": uid, "target": target,
+		"until": until, "cidr": cidr})
+}
+
+func hasKey(q map[string][]string, key string) bool {
+	_, ok := q[key]
+	return ok
 }
 
 func (s *Server) notRegistered(w http.ResponseWriter, uid string) {
