@@ -110,7 +110,7 @@ func TestVGUIStateShape(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/status":
-			io.WriteString(w, `{"count":1,"clients":{"demo":{"port":7911,"node":"vpn-a"}}}`)
+			io.WriteString(w, `{"count":2,"clients":{"demo":{"port":7911,"node":"vpn-a"},"other":{"port":7912,"node":"vpn-z"}}}`)
 		case "/nodes":
 			io.WriteString(w, `{"count":1,"nodes":["vpn-a"]}`)
 		case "/providers/proxies/hub":
@@ -123,6 +123,7 @@ func TestVGUIStateShape(t *testing.T) {
 	s := newTest(t, up.URL)
 	rec := do(t, s, "GET", "/p/vg/ui-state", "127.0.0.1", nil)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"alive": true`) ||
+		!strings.Contains(rec.Body.String(), `"alive": null`) ||
 		!strings.Contains(rec.Body.String(), `"host": "`+up.URL+`"`) {
 		t.Fatalf("ui-state code=%d body=%s", rec.Code, rec.Body.String())
 	}

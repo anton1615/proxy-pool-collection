@@ -1,0 +1,991 @@
+#!/usr/bin/env python3
+"""ppc-switch: move proxy pool roles between their Python units and the Go ``ppc`` binary.
+
+A role is one ``ensure`` line of poolsvc-sup.sh: a Python unit the supervisor
+keeps alive. ROLES below names the matching Go unit. While
+/var/lib/poolsvc/mode/<role> holds ``go`` the supervisor ensures the Go unit
+instead, so a crashed Go unit is restarted exactly like the Python one.
+
+  ppc-switch plan                          every role: mode, Python pids, Go pids, health
+  ppc-switch precheck                      what to-go needs, switching nothing
+  ppc-switch to-go ROLE [--lease SECONDS]  stop Python, snapshot state, start Go, wait health
+  ppc-switch to-py ROLE [--restore]        stop Go, a supervisor pass restarts Python
+  ppc-switch trial --roles A,B --minutes N [--baseline M]
+                                          to-go, sample, probe, auto-rollback, to-py, report
+
+Supervisor hooks: ``pattern go ROLE``, ``start go ROLE`` (execs the unit) and
+``to-py ROLE --no-pass`` when a lease expires. A lease caps how long a role
+stays switched without ``trial`` renewing it, so a dead trial rolls back.
+"""
+import argparse
+import contextlib
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+ROOT = os.environ.get("PPC_SWITCH_ROOT", "/var/lib/poolsvc")
+PPC = os.environ.get("PPC_SWITCH_PPC", "/usr/local/bin/ppc")
+SUP = os.environ.get("PPC_SWITCH_SUP", "/usr/local/bin/poolsvc-sup.sh")
+SELF = os.environ.get("PPC_SWITCH_BIN", "/usr/local/bin/ppc-switch")
+LOGDIR = os.environ.get("PPC_SWITCH_LOGDIR", "/var/log/poolsvc")
+MODE, SNAP, TRIALS = (os.path.join(ROOT, p) for p in ("mode", "snap", "trials"))
+CLEAN_ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"}
+ORIG_SUP_SHA = "f90882b2e7c9588feb8e94ea72b3d5065e17b02db600d2a0b8baae2067bf0fa7"
+HOLD, GO = "hold", "go"          # hold: a switch is half done, the supervisor starts nothing
+DEFAULT_LEASE, LEASE = 3600, 600
+ROLE_ORDER = ["webui", "shared-mihomo-reg", "shared-mihomo-gen", "vpngate-hub", "vpngate-speed",
+              "urn-hub", "urn-speed", "windscribe", "urn-pool", "ipp"]
+PANIC = re.compile(r"panic: |fatal error: |FATAL |Traceback \(most recent call last\)")
+DETERMINISTIC = ("socks", "ws", "register", "webui", "http")
+BACKUP = "import sqlite3,sys;s=sqlite3.connect(sys.argv[1]);d=sqlite3.connect(sys.argv[2]);s.backup(d);d.close();s.close()"
+
+TAIL = "100.74.116.53"
+IPP, URN, WS = "/tmp/pools/ipp", "/tmp/pools/urn-pool", "/tmp/pools/windscribe-pool"
+SM = "/home/sprite/services/shared-mihomo"
+REPO = "/home/sprite/proxy-pool-collection"
+PY, BASH = r"python[0-9.]*$", r"^bash$"
+
+
+class SwitchError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- roles
+
+def _read(path):
+    try:
+        with open(path) as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def default_roles():
+    foxy_tok = re.search(r"--ui-token (\S+)", _read("/usr/local/bin/ipp-svc.sh"))
+    urn_tok = re.search(r"--ui-token (\S+)", _read("/usr/local/bin/urn-pool-svc.sh"))
+    kill = {"KILL_RESP_GRACE": "15", "KILL_REQ_GRACE": "30"}
+    sm_env = {"SHARED_MIHOMO_API": "http://127.0.0.1:7910"}
+    return {
+        "webui": dict(
+            py=r"python3 server\.py$", py_exe=PY, py_has="server.py",
+            go=r"ppc webui --config",
+            cmd=["sudo", "-u", "sprite", "bash", "-c",
+                 f"cd {REPO} && exec {PPC} webui --config webui/config.json --root ."],
+            health="http://127.0.0.1:8787/pools.js", ports=[8787], grace=30, probe="webui"),
+        "shared-mihomo-reg": dict(
+            py=r"register\.py$", py_exe=PY, py_has="register.py",
+            go=r"ppc register --state",
+            env={**sm_env, "SHARED_MIHOMO_REG_BIND": "0.0.0.0", "SHARED_MIHOMO_ADVERTISE": TAIL},
+            cmd=[PPC, "register", "--state", f"{SM}/register.json"],
+            health="http://127.0.0.1:8095/status", ports=[8095], grace=30,
+            state=[f"{SM}/register.json", f"{SM}/cooldown.json"], probe="register"),
+        "shared-mihomo-gen": dict(
+            py=r"shared-mihomo-gen-svc\.sh$", py_exe=BASH, py_has="shared-mihomo-gen-svc.sh",
+            cwd=f"{SM}/app", env=sm_env, loop=[PPC, "gen-provider"], every=300, drain=True,
+            probe="gen", marker=f"{SM}/app/providers/hub-nodes.yaml", first_round=300),
+        "vpngate-hub": dict(
+            py=r"vpngate-hub-svc\.sh$", py_exe=BASH, py_has="vpngate-hub-svc.sh",
+            env={"PUBLISH_MAX": "4000"},
+            loop=["nice", "-n", "10", PPC, "vpngate-hub", "--once"], every=1800, drain=True,
+            state=["/var/lib/vpngate-hub/hub.sqlite"], probe="hub", first_round=1200),
+        "vpngate-speed": dict(
+            py=r"vpngate-speed\.py$", py_exe=PY, py_has="vpngate-speed.py",
+            go=r"ppc vpngate-speed", pre="set -a; . /etc/vpngate-speed/peer.env; set +a",
+            env={"SPEED_LOAD_LIMIT": "40", "SPEED_PARALLEL": "8"},
+            cmd=["nice", "-n", "19", PPC, "vpngate-speed"], settle=20, probe="log"),
+        "urn-hub": dict(
+            py=r"urn-hub-svc\.sh$", py_exe=BASH, py_has="urn-hub-svc.sh",
+            cwd=URN, loop=[PPC, "urn-hub", "--dir", URN], every=1800, drain=True,
+            state=[f"{URN}/hub.sqlite", f"{URN}/hub-open.json"], probe="hub", first_round=1200),
+        "urn-speed": dict(
+            py=r"urn-speed\.py", py_exe=PY, py_has="urn-speed.py",
+            go=r"ppc urn-speed --dir", pre="mkdir -p /tmp/urnspd",
+            env={"URNPROXY": "/tmp/pools/urn/urnproxy", "SPEED_DAILY_GB": "0", "SPEED_MEASURE_FRACTION": "0.02",
+                 "SPEED_LOAD_LIMIT": "40", "SPEED_WORKERS": "3"},
+            cmd=[PPC, "urn-speed", "--dir", URN], settle=20, probe="log"),
+        "windscribe": dict(
+            py=r"wspool\.py", py_exe=PY, py_has="wspool.py",
+            go=r"ppc ws$", cwd=WS, port="public_port",
+            env={"BIND_HOST": "0.0.0.0", "PUBLIC_HOST": TAIL, "API_PORT": "8094", **kill},
+            cmd=[PPC, "ws"], health=ws_health, ports=[8094], grace=300,
+            state=[f"{WS}/state.json"], probe="ws"),
+        "urn-pool": dict(
+            py=r"urnpool\.py", py_exe=PY, py_has="urnpool.py",
+            go=r"ppc urn --bind-host", cwd=URN, env={"URNPROXY": "/tmp/pools/urn/urnproxy", **kill},
+            cmd=["setpriv", "--reuid=65534", "--regid=65534", "--init-groups",
+                 PPC, "urn", "--bind-host", "0.0.0.0", "--ui-token", urn_tok and urn_tok.group(1)],
+            health="http://127.0.0.1:8090/urn-dashboard/status", ports=[8090], grace=180,
+            state=[f"{URN}/db.sqlite"], probe="socks"),
+        "ipp": dict(
+            py=r"wrapper\.py.*api-port 8080", py_exe=PY, py_has="wrapper.py",
+            go=r"ppc foxy --pool", cwd=IPP, env=kill,
+            cmd=[PPC, "foxy", "--pool", "pool.txt", "--auth-dir", "auth", "--pool-dir", "pools", "--db", "db.sqlite",
+                 "--foxyvpn", f"{IPP}/.venv313/bin/foxyvpn", "--api-host", "0.0.0.0", "--bind-host", "0.0.0.0",
+                 "--api-port", "8080", "--ui-token", foxy_tok and foxy_tok.group(1)],
+            health=f"http://127.0.0.1:8080/{foxy_tok and foxy_tok.group(1)}/status", ports=[8080], grace=180,
+            state=[f"{IPP}/db.sqlite"], probe="socks"),
+    }
+
+
+def ws_health(name, r):
+    return f"http://127.0.0.1:8094/{_read(f'{WS}/uitoken').strip()}/status"
+
+
+_ROLES = None
+
+
+def roles():
+    global _ROLES
+    if _ROLES is None:
+        path = os.environ.get("PPC_SWITCH_ROLES")
+        table = json.load(open(path)) if path else default_roles()
+        _ROLES = {}
+        for name, r in table.items():
+            r.setdefault("cwd", "")
+            r.setdefault("env", {})
+            r.setdefault("state", [])
+            if r.get("loop"):
+                r["go"] = f"ppc-switch go {name}"
+                r.setdefault("go_exe", BASH)
+                r.setdefault("go_has", r["go"])
+            else:
+                r.setdefault("go_exe", r"^ppc$")
+                r.setdefault("go_has", r["go"].split()[1].rstrip("$^"))
+            if re.search(r"\\[dDwWsS]", r["py"] + r["go"]):
+                raise SwitchError(f"{name}: pgrep matches with glibc regex, which has no \\d \\w \\s; write a class")
+            _ROLES[name] = r
+    return _ROLES
+
+
+def role(name):
+    try:
+        return roles()[name]
+    except KeyError:
+        raise SwitchError(f"unknown role {name!r}") from None
+
+
+# ---------------------------------------------------------------- process state
+
+def run(argv, timeout=60):
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+
+
+def cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            return [b.decode("utf-8", "replace") for b in fh.read().split(b"\0") if b]
+    except OSError:
+        return []
+
+
+def stat_fields(pid):
+    """Fields after the comm in /proc/<pid>/stat, so field N of proc(5) is index N-3."""
+    try:
+        with open(f"/proc/{pid}/stat") as fh:
+            return fh.read().rsplit(")", 1)[1].split()
+    except OSError:
+        return []
+
+
+def alive(pid):
+    f = stat_fields(pid)          # a killed child its parent never reaped is a zombie: gone for our purpose
+    return bool(f) and f[0] != "Z"
+
+
+def start_ticks(pid):
+    f = stat_fields(pid)
+    return f[19] if f else ""
+
+
+def cpu_ticks(pid):
+    f = stat_fields(pid)
+    return int(f[11]) + int(f[12]) if f else 0
+
+
+def pgrep(pattern):
+    return run(["pgrep", "-f", "--", pattern]).stdout.split()
+
+
+def children(pid):
+    return run(["pgrep", "-P", str(pid)]).stdout.split()
+
+
+def descendants(pid):
+    out, stack = [], [pid]
+    while stack:
+        for kid in children(stack.pop()):
+            out.append(int(kid))
+            stack.append(kid)
+    return out
+
+
+def unit_pids(name, kind):
+    """Main pids of a role's unit: cmdline matches the pattern, argv[0] is the exe, an argument carries `has`."""
+    r = role(name)
+    found = []
+    for pid in pgrep(r[kind]):
+        argv = cmdline(pid)
+        if argv and re.search(r[kind + "_exe"], os.path.basename(argv[0])) and any(r[kind + "_has"] in a for a in argv[1:]):
+            found.append(int(pid))
+    return found
+
+
+def listening_ports():
+    ports = set()
+    for line in run(["ss", "-ltnH"]).stdout.splitlines():
+        cols = line.split()
+        if len(cols) > 3 and cols[3].rsplit(":", 1)[-1].isdigit():
+            ports.add(int(cols[3].rsplit(":", 1)[1]))
+    return ports
+
+
+def wait_gone(pids, grace):
+    end = time.time() + grace
+    while any(alive(p) for p in pids) and time.time() < end:
+        time.sleep(0.5)
+    return not any(alive(p) for p in pids)
+
+
+def stop_pids(pids, grace):
+    """TERM, wait, KILL. Returns the pids that survived."""
+    pids = [p for p in pids if alive(p)]
+    for p in pids:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(p, signal.SIGTERM)
+    if pids and not wait_gone(pids, grace):
+        for p in pids:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(p, signal.SIGKILL)
+        wait_gone(pids, 10)
+    return [p for p in pids if alive(p)]
+
+
+def stop_unit(name, kind):
+    """Stop a role's unit and the children it leaves behind. Returns (survivors, ports still listening).
+
+    A draining role is a loop around one round: only the loop stops, the round may finish first.
+    """
+    r = role(name)
+    mains = unit_pids(name, kind)
+    kids = {(int(p), start_ticks(p)) for m in mains for p in descendants(m)}
+    if mains and r.get("drain"):
+        stop_pids(mains, 20)
+        wait_gone([p for p, _ in kids], r.get("drain_wait", 900))
+    left = stop_pids(mains, r.get("term", 30))
+    left += stop_pids([p for p, t in kids if t and start_ticks(p) == t], 15)
+    ports = set(r.get("ports") or [])
+    end = time.time() + 20
+    while ports & listening_ports() and time.time() < end:
+        time.sleep(1)
+    return left, sorted(ports & listening_ports())
+
+
+# ---------------------------------------------------------------- state files
+
+def mode_path(name):
+    return os.path.join(MODE, name)
+
+
+def read_mode(name):
+    d = {"mode": ""}
+    for line in _read(mode_path(name)).splitlines():
+        if "=" in line:
+            k, _, v = line.partition("=")
+            d[k] = v
+        elif line:
+            d["mode"] = line
+    return d
+
+
+def write_mode(name, mode, lease=0, trial=""):
+    os.makedirs(MODE, exist_ok=True)
+    if not mode:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(mode_path(name))
+        return
+    tmp = mode_path(name) + ".tmp"
+    with open(tmp, "w") as fh:
+        fh.write(f"{mode}\n" + (f"lease={int(time.time() + lease)}\n" if lease else "")
+                 + (f"trial={trial}\n" if trial else ""))
+    os.replace(tmp, mode_path(name))
+
+
+def owner_prefix(path):
+    st = os.stat(path)
+    if not st.st_uid or st.st_uid == os.geteuid():
+        return []
+    return ["setpriv", f"--reuid={st.st_uid}", f"--regid={st.st_gid}", "--init-groups"]
+
+
+def snapshot(name):
+    """Copy the role's state while nothing runs. Returns the directory."""
+    r = role(name)
+    dest = os.path.join(SNAP, name, time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
+    os.makedirs(dest, exist_ok=True)
+    meta = {}
+    for src in r.get("state") or []:
+        if not os.path.exists(src):
+            continue
+        st, base = os.stat(src), os.path.basename(src)
+        out = os.path.join(dest, base)
+        if src.endswith(".sqlite"):
+            # Back up as the owner: sqlite touches -wal/-shm beside the db and the owner must keep them usable.
+            if os.geteuid() == 0:
+                os.chown(dest, st.st_uid, st.st_gid)
+            p = run(owner_prefix(src) + [sys.executable, "-c", BACKUP, src, out])
+            if p.returncode != 0:
+                raise SwitchError(f"snapshot {src}: {p.stderr.strip()}")
+        else:
+            shutil.copy2(src, out)
+        meta[base] = {"src": src, "uid": st.st_uid, "gid": st.st_gid, "mode": st.st_mode & 0o7777}
+    with open(os.path.join(dest, "sources.json"), "w") as fh:
+        json.dump(meta, fh, indent=1)
+    keep = os.path.join(SNAP, name)
+    for old in sorted(os.listdir(keep))[:-3]:
+        shutil.rmtree(os.path.join(keep, old))
+    return dest
+
+
+def restore_snapshot(name):
+    """Put the newest snapshot back, each file with its owner and mode. Raises if there is nothing to restore."""
+    src_dir = os.path.join(SNAP, name, sorted(os.listdir(os.path.join(SNAP, name)))[-1])
+    for base, m in json.load(open(os.path.join(src_dir, "sources.json"))).items():
+        for suffix in ("-wal", "-shm"):    # a restored db is whole; a stale wal beside it would corrupt it
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(m["src"] + suffix)
+        shutil.copyfile(os.path.join(src_dir, base), m["src"])
+        os.chown(m["src"], m["uid"], m["gid"])
+        os.chmod(m["src"], m["mode"])
+    return src_dir
+
+
+def event(action, **kw):
+    os.makedirs(ROOT, exist_ok=True)
+    with open(os.path.join(ROOT, "events.jsonl"), "a") as fh:
+        fh.write(json.dumps({"t": round(time.time()), "action": action, **kw}) + "\n")
+
+
+# ---------------------------------------------------------------- start / health
+
+def go_shell(name):
+    """Shell text the Go unit runs as; ``start go NAME`` execs it."""
+    r = role(name)
+    parts = []
+    if r.get("cwd"):
+        parts.append(f"cd {shlex.quote(r['cwd'])} || exit 1")
+    if r.get("env"):
+        parts.append("export " + " ".join(f"{k}={shlex.quote(v)}" for k, v in r["env"].items()))
+    if r.get("pre"):
+        parts.append(f"{{ {r['pre']} ;}} || exit 1")
+    if r.get("loop"):
+        parts.append(f"while :; do {shlex.join(r['loop'])}; sleep {int(r.get('every', 300))}; done # ppc-switch go {name}")
+    else:
+        parts.append("exec " + shlex.join(r["cmd"]))
+    return "; ".join(parts)
+
+
+def unit_env(name):
+    return {**CLEAN_ENV, **role(name).get("env", {})}
+
+
+def start_go(name):
+    log = go_log(name)
+    os.makedirs(LOGDIR, exist_ok=True)
+    with open(log, "ab") as fh:
+        subprocess.Popen(["bash", "-c", go_shell(name)], stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
+                         env=unit_env(name), cwd=role(name).get("cwd") or "/", start_new_session=True)
+
+
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def http(url, timeout=15):
+    """GET url. Returns (status, body); status 0 means no answer."""
+    try:
+        with _opener.open(url, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+    except Exception:
+        return 0, b""
+
+
+def http_json(url):
+    code, body = http(url)
+    return json.loads(body) if code == 200 else None
+
+
+def health_url(name):
+    url = role(name).get("health")
+    return url(name, role(name)) if callable(url) else url
+
+
+def wait_up(name, kind, grace):
+    """Wait for a unit and its health URL. Returns (ok, why-not)."""
+    url, end = health_url(name), time.time() + 15
+    while time.time() < end and not unit_pids(name, kind):
+        time.sleep(0.5)
+    if not unit_pids(name, kind):
+        return False, f"no {kind} process 15s after start"
+    end = time.time() + grace
+    code = 0
+    if url:
+        while time.time() < end and unit_pids(name, kind) and (code := http(url)[0]) != 200:
+            time.sleep(2)
+    else:
+        time.sleep(role(name).get("settle", 10))
+    if not unit_pids(name, kind):
+        return False, f"{kind} process died during startup"
+    if url and code != 200:
+        return False, f"http {code} on {url}"
+    return True, "up"
+
+
+# ---------------------------------------------------------------- switching
+
+def sup_pass():
+    return run(["bash", SUP, "--once"], timeout=300)
+
+
+def to_go(name, lease=DEFAULT_LEASE, trial=""):
+    """Python -> Go for one role. Returns the trial context. On any failure the role is back on Python."""
+    with role_lock(name):
+        return switch_to_go(name, lease, trial)
+
+
+def to_py(name, restore=False, do_pass=True, reason=""):
+    """Go -> Python for one role. Returns (ok, why-not)."""
+    with role_lock(name):
+        return switch_to_py(name, restore, do_pass, reason)
+
+
+def switch_to_go(name, lease, trial):
+    r = role(name)
+    lease = lease or DEFAULT_LEASE
+    if unit_pids(name, "go"):
+        raise SwitchError(f"{name}: Go unit already running")
+    write_mode(name, HOLD, lease, trial)
+    ctx = {"since": 0, "log_off": 0, "round_seen": False}
+    try:
+        left, busy = stop_unit(name, "py")
+        if left or busy:
+            raise SwitchError(f"Python unit still holds {left or busy}")
+        snap = snapshot(name)
+        # Start under hold, publish go only once the unit exists: the supervisor never races this start.
+        ctx["log_off"] = log_size(go_log(name))
+        start_go(name)
+        ok, why = wait_up(name, "go", r.get("grace", 30))
+        if not ok:
+            raise SwitchError(why)
+        ctx["since"] = time.time()
+        write_mode(name, GO, lease, trial)
+    except Exception as exc:
+        with contextlib.suppress(Exception):
+            switch_to_py(name, False, True, f"to-go failed: {exc}")
+        raise SwitchError(f"{name}: back on Python, Go never took over ({exc})") from None
+    event("to-go", role=name, lease=lease, trial=trial, snapshot=snap)
+    return ctx
+
+
+def switch_to_py(name, restore, do_pass, reason):
+    left, busy = stop_unit(name, "go")
+    if left or busy:
+        # Leave the mode alone: with the Go unit still alive, starting Python beside it helps nobody.
+        event("to-py", role=name, ok=False, reason=reason, left=left, busy=busy)
+        return False, f"Go unit still holds {left or busy}"
+    if restore:
+        restore_snapshot(name)
+    write_mode(name, "")
+    if do_pass:
+        sup_pass()
+    ok, why = wait_up(name, "py", role(name).get("grace_py", role(name).get("grace", 30)))
+    event("to-py", role=name, ok=ok, why=why, restore=restore, reason=reason)
+    return ok, why
+
+
+# ---------------------------------------------------------------- measuring
+
+def go_log(name):
+    return os.path.join(LOGDIR, f"{name}-go.log")
+
+
+def unit_log(name, unit):
+    return go_log(name) if unit == "go" else os.path.join(LOGDIR, f"{name}.log")
+
+
+def log_size(path):
+    return os.path.getsize(path) if os.path.exists(path) else 0
+
+
+def log_since(path, ctx, key="log_off"):
+    """Log text written since the last call; ctx[key] is how far this reader got."""
+    off = ctx.get(key, 0)
+    try:
+        if os.path.getsize(path) < off:
+            off = 0
+        with open(path, "rb") as fh:
+            fh.seek(off)
+            data = fh.read()
+    except OSError:
+        data = b""
+    ctx[key] = off + len(data)
+    return data.decode("utf-8", "replace")
+
+
+def sample(name, unit, prev):
+    """One liveness sample of a unit and its whole process tree."""
+    mains = unit_pids(name, unit)
+    tree = mains + [p for m in mains for p in descendants(m)]
+    rss = 0
+    if tree:
+        rss = sum(int(x) for x in run(["ps", "-o", "rss=", "-p", ",".join(map(str, tree))]).stdout.split())
+    ticks = sum(cpu_ticks(p) for p in tree)
+    url = health_url(name)
+    s = {"t": round(time.time()), "alive": bool(mains), "pid": mains[0] if mains else None, "procs": len(tree),
+         "rss_kb": rss, "health": http(url)[0] if url else None, "ticks": ticks}
+    dt = s["t"] - prev["t"] if prev and s["t"] > prev["t"] else 0
+    s["cpu_pct"] = round((ticks - prev["ticks"]) / os.sysconf("SC_CLK_TCK") / dt * 100, 1) if dt else 0.0
+    return s
+
+
+def curl(proxy, url="https://www.cloudflare.com/cdn-cgi/trace"):
+    p = subprocess.run(["curl", "-s", "-o", "/dev/null", "-m", "25", "-w", "%{http_code}", "-x", proxy, url],
+                       capture_output=True, text=True)
+    code = p.stdout.strip() or f"exit {p.returncode}"
+    return code == "200", code
+
+
+def pick_port(data, r):
+    """Port of a client that looks alive and rotate5m does not rotate, from a status document."""
+    key = r.get("port", "port")
+    if not isinstance(data, dict):
+        return None
+    for items in data.values():
+        entries = items if isinstance(items, list) else \
+            [{"uid": uid, **v} for uid, v in items.items() if isinstance(v, dict)] if isinstance(items, dict) else []
+        for i in entries:
+            if (isinstance(i, dict) and not str(i.get("uid", "")).startswith("rot5m")
+                    and not any(i.get(k) is False for k in ("backend_alive", "alive", "up"))
+                    and isinstance(i.get(key), int)):
+                return i[key]
+    return None
+
+
+def probe(name, ctx, unit):
+    """One functional check of a role. Returns (ok, detail)."""
+    r = role(name)
+    kind = r.get("probe")
+    if kind in ("socks", "ws", "register"):
+        data = http_json("http://127.0.0.1:8095/status" if kind == "register" else health_url(name))
+        port = pick_port(data, r)
+        if not port:
+            return False, "no live client in status"
+        proxies = {"socks": ["socks5h"], "ws": ["socks5h", "http"], "register": ["http"]}[kind]
+        for scheme in proxies:
+            ok, code = curl(f"{scheme}://127.0.0.1:{port}")
+            if not ok:
+                return False, f"{scheme}://127.0.0.1:{port} -> {code}"
+        return True, f"port {port}"
+    if kind == "http":
+        code = http(r["probe_url"])[0]
+        return code == 200, f"http {code} on {r['probe_url']}"
+    if kind == "webui":
+        base = r["health"].rsplit("/", 1)[0]
+        code, body = http(r["health"])
+        ids = re.findall(r'"([\w-]+)":\s*\{', body.decode("utf-8", "replace"))
+        proxied = [http(f"{base}/p/{i}/status", 20)[0] for i in ids if i not in ("vg", "ray")]
+        ui = http(f"{base}/p/vg/ui-state", 20)[0]
+        ok = code == 200 and ui == 200 and (not proxied or 200 in proxied)
+        return ok, f"pools.js={code} ui-state={ui} proxied={proxied}"
+    if kind == "gen":
+        try:
+            age = time.time() - os.stat(r["marker"]).st_mtime
+        except OSError as exc:
+            return False, str(exc)
+        if os.stat(r["marker"]).st_mtime >= ctx["since"]:
+            ctx["round_seen"] = True
+        return ctx["round_seen"], f"{os.path.basename(r['marker'])} written {int(age)}s ago"
+    if kind == "hub":
+        text = log_since(unit_log(name, unit), ctx)
+        if "round done" in text:
+            ctx["round_seen"] = True
+        return ctx["round_seen"], "round done" if ctx["round_seen"] else "no round done yet"
+    if kind == "log":
+        path = unit_log(name, unit)
+        size = os.path.getsize(path) if os.path.exists(path) else 0
+        ok = size > ctx.get("log_size", 0)
+        ctx["log_size"] = max(size, ctx.get("log_size", 0))
+        return ok, f"log {size} bytes"
+
+
+def trial(args):
+    names = [n for n in args.roles.split(",") if n]
+    bad = [n for n in names if n not in roles()]
+    if bad:
+        raise SwitchError(f"unknown role(s): {', '.join(bad)}")
+    tid = args.id or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    tdir = os.path.join(TRIALS, tid)
+    os.makedirs(tdir, exist_ok=True)
+    out = open(os.path.join(tdir, "samples.jsonl"), "a")
+
+    def say(msg):
+        print(f"{time.strftime('%H:%M:%S', time.gmtime())}Z {msg}", flush=True)
+
+    st, ctx, prev, reliable = {}, {}, {}, {}
+    for n in names:
+        st[n] = {"status": "py", "since": 0, "probe_base": [0, 0], "probe": [0, 0], "fail": "", "health_fail": 0,
+                 "dead": 0, "probe_fail": 0, "restarts": 0, "pid": None, "health_ok": 0, "samples": 0,
+                 "py_rss": [], "go_rss": [], "go_cpu": []}
+        ctx[n] = {"since": time.time(), "log_off": log_size(unit_log(n, "py")), "round_seen": False}
+
+    def leave(n, result, reason):
+        """Roll one role back. The lease renewer skips a role from the moment this marks it leaving."""
+        st[n]["status"] = "leaving"
+        good = to_py(n, reason=reason)[0]
+        st[n]["status"] = result if good else "rollback-failed"
+        say(f"to-py {n}: {st[n]['status']}")
+
+    def look(n, unit, i):
+        """Sample one role; on Go, roll it back the moment it breaks."""
+        s = prev[n] = sample(n, unit, prev.get(n))
+        s.update(role=n, unit=unit)
+        out.write(json.dumps(s) + "\n")
+        out.flush()
+        S = st[n]
+        if unit == "py":
+            S["py_rss"].append(s["rss_kb"])
+            if i % 2 == 0:
+                S["probe_base"][0 if probe(n, ctx[n], "py")[0] else 1] += 1
+            return
+        S["samples"] += 1
+        S["go_rss"].append(s["rss_kb"])
+        S["go_cpu"].append(s["cpu_pct"])
+        hit = PANIC.search(log_since(go_log(n), ctx[n], "panic_off"))
+        if S["pid"] is not None and s["pid"] != S["pid"]:
+            S["restarts"] += 1
+        S["pid"] = s["pid"]
+        S["dead"] = 0 if s["alive"] else S["dead"] + 1
+        if s["health"] is not None:
+            S["health_fail"] = 0 if s["health"] == 200 else S["health_fail"] + 1
+            S["health_ok"] += s["health"] == 200
+        if i % 2 == 0:
+            ok, why = probe(n, ctx[n], "go")
+            S["probe"][0 if ok else 1] += 1
+            S["probe_fail"] = 0 if ok else S["probe_fail"] + 1
+            S["last_probe"] = why
+        first = role(n).get("first_round")
+        if hit:
+            S["fail"] = f"go log: {hit.group(0).strip()}"
+        elif S["restarts"] >= 3:
+            S["fail"] = f"crash loop, {S['restarts']} restarts"
+        elif S["dead"] >= 2:
+            S["fail"] = "not running for 2 samples"
+        elif S["health_fail"] >= 3:
+            S["fail"] = f"health failing 3 samples (last {s['health']})"
+        elif S["probe_fail"] >= 3 and reliable[n]:
+            S["fail"] = f"probe failing 3x: {S['last_probe']}"
+        elif first and time.time() - ctx[n]["since"] > first and not ctx[n]["round_seen"]:
+            S["fail"] = f"no completed round {first}s after switch"
+        if S["fail"]:
+            say(f"{n}: ROLLBACK -- {S['fail']}")
+            leave(n, "rolled-back", S["fail"])
+
+    stop = threading.Event()
+
+    def renew():
+        # Renew hold too: a role whose Python unit is still draining must not have its lease expire under it.
+        while not stop.wait(60):
+            for n in names:
+                m = read_mode(n)
+                if m.get("trial") == tid and st[n]["status"] != "leaving":
+                    write_mode(n, m["mode"], LEASE, tid)
+
+    if args.baseline:
+        say(f"baseline: {args.baseline} min on Python, {', '.join(names)}")
+        end, i = time.time() + args.baseline * 60, 0
+        while time.time() < end:
+            for n in names:
+                look(n, "py", i)
+            i += 1
+            time.sleep(min(args.interval, max(0, end - time.time())))
+        for n in names:
+            tried = sum(st[n]["probe_base"])
+            reliable[n] = tried and st[n]["probe_base"][0] / tried >= 0.5
+            say(f"  {n}: python probe {st[n]['probe_base'][0]}/{tried}, rss {mb(st[n]['py_rss'])} MB")
+    else:
+        reliable.update({n: role(n).get("probe") in DETERMINISTIC for n in names})
+
+    threading.Thread(target=renew, daemon=True).start()
+    for n in names:
+        say(f"to-go {n}")
+        try:
+            ctx[n] = to_go(n, LEASE, tid)
+            st[n].update(status="go", since=time.time())
+            say(f"  {n}: Go unit up, pid {unit_pids(n, 'go')}")
+        except SwitchError as exc:
+            st[n].update(status="to-go failed", fail=str(exc))
+            say(f"  {n}: {exc}")
+
+    deadline, i = time.time() + args.minutes * 60, 0
+    while time.time() < deadline and any(st[n]["status"] == "go" for n in names):
+        for n in names:
+            if st[n]["status"] == "go":
+                look(n, "go", i)
+        i += 1
+        time.sleep(min(args.interval, max(0, deadline - time.time())))
+    stop.set()
+    for n in names:
+        if st[n]["status"] == "go":
+            leave(n, "ok", "trial end")
+
+    rows = [f"trial {tid}: {args.minutes} min on Go, baseline {args.baseline} min",
+            f"{'role':<19} {'result':<14} {'go min':>6} {'rss py MB':>9} {'rss go MB':>9} {'cpu%':>5} "
+            f"{'health':>8} {'probe':>7} {'py probe':>8} {'restarts':>8}  why"]
+    for n in names:
+        S = st[n]
+        mins = (time.time() - S["since"]) / 60 if S["since"] else 0
+        base = f"{S['probe_base'][0]}/{sum(S['probe_base'])}" if sum(S["probe_base"]) else "n/a"
+        rows.append(f"{n:<19} {S['status']:<14} {mins:>6.1f} {mb(S['py_rss']):>9} {mb(S['go_rss']):>9} "
+                    f"{mean(S['go_cpu']):>5.1f} {str(S['health_ok']) + '/' + str(S['samples']):>8} "
+                    f"{str(S['probe'][0]) + '/' + str(sum(S['probe'])):>7} {base:>8} {S['restarts']:>8}  {S['fail']}")
+    report = "\n".join(rows)
+    with open(os.path.join(tdir, "summary.json"), "w") as fh:
+        json.dump({"id": tid, "roles": names, "minutes": args.minutes, "baseline": args.baseline, "reliable": reliable,
+                   "detail": st, "report": report}, fh, indent=1)
+    print(report, flush=True)
+    return all(st[n]["status"] == "ok" for n in names)
+
+
+def mb(values):
+    """Mean of sizes in kB, in whole MB."""
+    return round(mean(values) / 1024) if values else "-"
+
+
+def mean(values):
+    return sum(values) / len(values) if values else 0
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_plan(args):
+    print(f"{'role':<19} {'mode':<6} {'python':<9} {'go':<9} health")
+    for name in roles():
+        py, go = unit_pids(name, "py"), unit_pids(name, "go")
+        url = health_url(name)
+        print(f"{name:<19} {read_mode(name)['mode'] or 'py':<6} {','.join(map(str, py)) or '-':<9} "
+              f"{','.join(map(str, go)) or '-':<9} {http(url)[0] if url else '-'}")
+
+
+def cmd_precheck(args):
+    ok = True
+
+    def check(label, good, detail=""):
+        nonlocal ok
+        ok &= bool(good)
+        print(f"[{'ok' if good else 'FAIL'}] {label}" + (f" -- {detail}" if detail else ""))
+
+    p = run([PPC, "version"], timeout=30)
+    check("ppc runs", p.returncode == 0, (p.stdout.strip() or p.stderr.strip())[:80])
+    check("ppc-switch is the installed copy", os.path.realpath(SELF) == os.path.realpath(__file__), SELF)
+    sup = _read(SUP)
+    check("supervisor is mode-aware", "MODE_DIR=" in sup and "expire()" in sup, SUP)
+    check("supervisor loop running exactly once", len(sup_loops()) == 1, f"pids {sup_loops()}")
+    check("running as root", os.geteuid() == 0)
+    free = shutil.disk_usage(ROOT if os.path.exists(ROOT) else "/var").free
+    check("2 GB free under /var/lib", free > 2 << 30, f"{free >> 30} GB")
+    for tool in ("pgrep", "ss", "curl", "setpriv", "sudo", "nice"):
+        check(f"{tool} present", shutil.which(tool))
+    for name, r in roles().items():
+        py, go = unit_pids(name, "py"), unit_pids(name, "go")
+        check(f"{name}: one Python unit", len(py) == 1, f"pids {py}")
+        check(f"{name}: no Go unit yet", not go, f"pids {go}")
+        check(f"{name}: supervisor line matches table", f"ensure {name} '{r['py']}'" in sup, r["py"])
+        check(f"{name}: not switched", not read_mode(name)["mode"], read_mode(name)["mode"])
+        for path in ([r["cwd"]] if r.get("cwd") else []) + [a for a in (r.get("cmd") or r.get("loop") or []) if a.startswith("/")]:
+            check(f"{name}: {path}", os.path.exists(path))
+        for path in r.get("state") or []:
+            check(f"{name}: state {path}", os.path.exists(path))
+        url = health_url(name)
+        if url:
+            code = http(url)[0]
+            check(f"{name}: health", code == 200, f"http {code}")
+        tok = [a for a in (r.get("cmd") or []) if not a]
+        check(f"{name}: no empty argument in its command", not tok, str(tok))
+    return ok
+
+
+def sup_loops():
+    """Pids of the running supervisor loop, found by exact argv: its pgrep guard in poolsvc-start.sh never matches."""
+    found = []
+    for pid in os.listdir("/proc"):
+        if pid.isdigit():
+            argv = cmdline(pid)
+            if len(argv) == 2 and os.path.basename(argv[0]) == "bash" and argv[1] == SUP:
+                found.append(int(pid))
+    return found
+
+
+def sha256(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def cmd_install(args):
+    """Put the Go binary and this script in place, swap the supervisor, restart its loop once."""
+    if args.ppc:
+        data = gzip.open(args.ppc, "rb").read() if args.ppc.endswith(".gz") else open(args.ppc, "rb").read()
+        if args.sha and hashlib.sha256(data).hexdigest() != args.sha:
+            raise SwitchError(f"{args.ppc}: sha256 {hashlib.sha256(data).hexdigest()} is not {args.sha}")
+        tmp = PPC + ".new"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, PPC)
+        print(run([PPC, "version"]).stdout.strip())
+    if os.path.realpath(SELF) != os.path.realpath(__file__):
+        shutil.copyfile(os.path.realpath(__file__), SELF)
+        os.chmod(SELF, 0o755)
+    if not args.supervisor:
+        return True
+    if run(["bash", "-n", args.supervisor], timeout=30).returncode:
+        raise SwitchError(f"{args.supervisor}: bash -n failed")
+    cur, new = sha256(SUP), sha256(args.supervisor)
+    if cur != new:
+        if cur != ORIG_SUP_SHA and not args.force:
+            raise SwitchError(f"{SUP} is not the known original (sha256 {cur[:12]}); --force overwrites it anyway")
+        shutil.copy2(SUP, f"{SUP}.bak.{time.strftime('%Y%m%d-%H%M%S')}")
+        shutil.copyfile(args.supervisor, SUP)
+        os.chmod(SUP, 0o755)
+        stop_pids(sup_loops(), 10)
+        with open(os.path.join(LOGDIR, "supervisor.log"), "ab") as fh:
+            subprocess.Popen([SUP], stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True)
+        time.sleep(3)
+    loops = sup_loops()
+    print(f"supervisor sha256 {sha256(SUP)[:12]}, loops {loops}")
+    return len(loops) == 1
+
+
+@contextlib.contextmanager
+def role_lock(name, timeout=120):
+    """One switch per role at a time. The supervisor's own to-py must not wait forever, so this gives up."""
+    os.makedirs(ROOT, exist_ok=True)
+    with open(os.path.join(ROOT, f"{name}.lock"), "a") as fh:
+        end = time.time() + timeout
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() > end:
+                    raise SwitchError(f"{name}: another switch is running")
+                time.sleep(1)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="ppc-switch", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("plan").set_defaults(fn=cmd_plan)
+    sub.add_parser("precheck").set_defaults(fn=cmd_precheck)
+    sub.add_parser("status").set_defaults(fn=cmd_plan)
+    p = sub.add_parser("to-go", help="one role or all, in ROLE_ORDER")
+    p.add_argument("role")
+    p.add_argument("--lease", type=int, default=DEFAULT_LEASE, help="seconds before the supervisor reverts it (0: never)")
+    p.add_argument("--trial", default="")
+    p.set_defaults(fn=cmd_to_go)
+    p = sub.add_parser("to-py", help="one role or all")
+    p.add_argument("role")
+    p.add_argument("--restore", action="store_true", help="also put the newest snapshot back")
+    p.add_argument("--no-pass", action="store_true", help="supervisor hook: skip its pass, the next loop pass restarts Python")
+    p.add_argument("--reason", default="")
+    p.set_defaults(fn=cmd_to_py)
+    p = sub.add_parser("trial")
+    p.add_argument("--roles", required=True, help="comma separated")
+    p.add_argument("--minutes", type=float, required=True)
+    p.add_argument("--baseline", type=float, default=0, help="minutes to measure Python first")
+    p.add_argument("--interval", type=float, default=30, help="seconds between samples")
+    p.add_argument("--id", default="")
+    p.set_defaults(fn=cmd_trial)
+    p = sub.add_parser("pattern", help="supervisor hook: the Go unit's pgrep pattern")
+    p.add_argument("unit")
+    p.add_argument("role")
+    p.set_defaults(fn=cmd_pattern)
+    p = sub.add_parser("start", help="supervisor hook: exec a role's Go unit")
+    p.add_argument("unit")
+    p.add_argument("role")
+    p.set_defaults(fn=cmd_start)
+    p = sub.add_parser("install")
+    p.add_argument("--ppc", default="", help="ppc binary or .gz to install")
+    p.add_argument("--sha", default="", help="sha256 the binary must have, after gunzip")
+    p.add_argument("--supervisor", default="", help="new poolsvc-sup.sh")
+    p.add_argument("--force", action="store_true", help="overwrite an unknown supervisor")
+    p.set_defaults(fn=cmd_install)
+    args = ap.parse_args()
+    try:
+        if os.environ.get("PPC_SWITCH_ROLES") is None and args.cmd not in ("pattern", "start", "plan", "status") and os.geteuid() != 0:
+            raise SwitchError("switching needs root")
+        result = args.fn(args)
+    except (SwitchError, OSError, subprocess.SubprocessError) as exc:
+        print(f"ppc-switch: {exc}", file=sys.stderr, flush=True)
+        return 1
+    return 0 if result is not False else 1
+
+
+def cmd_pattern(args):
+    if args.unit != "go" or args.role not in roles():
+        return False
+    print(role(args.role)["go"])
+
+
+def cmd_start(args):
+    if args.unit != "go" or args.role not in roles():
+        raise SwitchError(f"no Go unit for {args.unit} {args.role}")
+    os.chdir(role(args.role).get("cwd") or "/")
+    os.execvpe("bash", ["bash", "-c", go_shell(args.role)], unit_env(args.role))
+
+
+def cmd_to_go(args):
+    names = [n for n in ROLE_ORDER if n in roles()] if args.role == "all" else [args.role]
+    failed = False
+    for name in names:
+        try:
+            to_go(name, args.lease, args.trial)
+            print(f"{name}: on Go (pid {unit_pids(name, 'go')}), lease {args.lease or 'none'}s")
+        except SwitchError as exc:
+            print(f"{exc}", flush=True)
+            failed = True
+    return not failed
+
+
+def cmd_to_py(args):
+    names = ([n for n in reversed(ROLE_ORDER) if n in roles() and read_mode(n)["mode"]]
+             if args.role == "all" else [args.role])
+    ok = True
+    for name in names:
+        good, why = to_py(name, args.restore, do_pass=not args.no_pass, reason=args.reason)
+        print(f"{name}: {'on Python' if good else 'PROBLEM, ' + why}", flush=True)
+        ok &= good
+    return ok
+
+
+def cmd_trial(args):
+    return trial(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

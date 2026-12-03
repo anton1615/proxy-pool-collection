@@ -304,6 +304,8 @@ func (s *Server) vgUIState(w http.ResponseWriter, cfg *Config) {
 			node, _ := m["node"].(string)
 			if b, ok := alive[node]; ok {
 				copy["alive"] = b
+			} else {
+				copy["alive"] = nil // register.py's answer carries the key for every client, known or not
 			}
 			clients[uid] = copy
 		}
