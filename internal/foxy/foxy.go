@@ -41,6 +41,7 @@ type Options struct {
 	PoolDir      string
 	DB           string
 	FoxyBin      string
+	GoBackend    bool
 	APIHost      string
 	BindHost     string
 	APIPort      int
@@ -389,6 +390,7 @@ func (p *Pool) spawnLocked(in *Instance, tokens []string, why string) bool {
 	if err != nil {
 		return false
 	}
+	bin := p.opt.FoxyBin
 	args := []string{
 		"--session-token", poolFile,
 		"--listen", p.backendAddr(in),
@@ -398,8 +400,16 @@ func (p *Pool) spawnLocked(in *Instance, tokens []string, why string) bool {
 	} else if in.Country != "" {
 		args = append(args, "--country", in.Country)
 	}
+	if p.opt.GoBackend {
+		self, err := os.Executable()
+		if err != nil {
+			self = os.Args[0]
+		}
+		bin = self
+		args = append([]string{"foxy-backend"}, args...)
+	}
 	proc, err := supervise.Start(supervise.Spec{Name: in.UID,
-		Args: append([]string{p.opt.FoxyBin}, args...), Log: logFile,
+		Args: append([]string{bin}, args...), Log: logFile,
 		Env: append(os.Environ(), "PPC_UID="+in.UID)})
 	if err != nil {
 		logFile.Close()

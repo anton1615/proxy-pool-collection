@@ -44,6 +44,8 @@ type Options struct {
 	KillResp    time.Duration
 	KillReq     time.Duration
 	UIPrefixMax int
+	SlotOffset  int
+	TunBase     int
 	// StartTunnel is a test seam; nil runs the real OpenVPN + inner SOCKS.
 	StartTunnel func(*Tunnel) bool
 }
@@ -57,6 +59,7 @@ func DefaultOptions() Options {
 		APIPerNode: 3, Poll: 120 * time.Second, QuotaSoft: 0.92, QuotaProbe: 0.75,
 		ProbeGap: 600 * time.Second, KillResp: 15 * time.Second, KillReq: 30 * time.Second,
 	}
+	opt.TunBase = 200
 	opt.StatePath = filepath.Join(base, "state.json")
 	opt.Inbox = filepath.Join(base, "inbox")
 	opt.AccDir = filepath.Join(base, "accounts")
@@ -297,7 +300,7 @@ func (s *Server) saveLocked() {
 
 func monthKey() string { return time.Now().UTC().Format("2006-01") }
 
-func tunName(slot int) string { return "tun" + strconv.Itoa(200+slot) }
+func tunName(base, slot int) string { return "tun" + strconv.Itoa(base+slot) }
 
 func labelOf(a Account) string { return a.Username }
 
@@ -342,7 +345,7 @@ func (s *Server) allocSlotLocked() int {
 	idx := s.st.NextSlot
 	s.st.NextSlot = idx + 1
 	s.saveLocked()
-	return idx
+	return idx + s.opt.SlotOffset
 }
 
 // liveSlotsLocked lists slots still recorded in state (retired ones too).

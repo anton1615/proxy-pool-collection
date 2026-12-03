@@ -1,5 +1,5 @@
-// Package foxyclient holds the Go FxA/Guardian quota probe used by the foxy
-// front. The tunnel backend stays the Python client until the R12 gate passes.
+// Package foxyclient holds the Go FxA/Guardian control plane and the
+// H2/H3 CONNECT worker (foxy-backend) that replaces the Python client.
 package foxyclient
 
 import (
@@ -25,7 +25,6 @@ const (
 	FXAServer       = "https://api.accounts.firefox.com/v1"
 	FirefoxClientID = "5882386c6d801776"
 	OAuthScope      = "profile https://identity.mozilla.com/apps/vpn"
-	protocolVersion = "identity.mozilla.com/picl/v1/"
 	guardianDefault = "https://vpn.mozilla.org"
 	userAgent       = "MozillaVPN/2.35.0 (sys:linux; iap:true)"
 )

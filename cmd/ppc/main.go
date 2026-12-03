@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/anton1615/proxy-pool-collection/internal/foxy"
 	"github.com/anton1615/proxy-pool-collection/internal/foxyclient"
@@ -19,6 +21,11 @@ import (
 	"github.com/anton1615/proxy-pool-collection/internal/mockup"
 	"github.com/anton1615/proxy-pool-collection/internal/register"
 	"github.com/anton1615/proxy-pool-collection/internal/sanitize"
+	"github.com/anton1615/proxy-pool-collection/internal/urn"
+	"github.com/anton1615/proxy-pool-collection/internal/urnhub"
+	"github.com/anton1615/proxy-pool-collection/internal/urnspeed"
+	"github.com/anton1615/proxy-pool-collection/internal/vghub"
+	"github.com/anton1615/proxy-pool-collection/internal/vgspeed"
 	"github.com/anton1615/proxy-pool-collection/internal/webui"
 	"github.com/anton1615/proxy-pool-collection/internal/ws"
 )
@@ -49,8 +56,22 @@ func main() {
 		fmt.Println("sanitize_scan: clean (first-party zero hits; vendored trees allowlisted)")
 	case "foxy":
 		runFoxy(os.Args[2:])
+	case "urn":
+		runURN(os.Args[2:])
+	case "rotate-urn":
+		runRotateURN(os.Args[2:])
+	case "vpngate-hub":
+		os.Exit(vghub.Main(os.Args[2:], vghub.Defaults()))
+	case "vpngate-speed":
+		os.Exit(vgspeed.Main())
+	case "urn-hub":
+		runUrnHub(os.Args[2:])
+	case "urn-speed":
+		runUrnSpeed(os.Args[2:])
 	case "ws":
 		runWS(os.Args[2:])
+	case "foxy-backend":
+		os.Exit(foxyclient.Main(os.Args[2:]))
 	case "foxy-probe":
 		runFoxyProbe(os.Args[2:])
 	case "register":
@@ -85,6 +106,7 @@ func runFoxy(args []string) {
 	fs.StringVar(&opt.PoolDir, "pool-dir", "", "state directory")
 	fs.StringVar(&opt.DB, "db", "", "sqlite database path")
 	fs.StringVar(&opt.FoxyBin, "foxyvpn", "", "foxyvpn client binary")
+	fs.BoolVar(&opt.GoBackend, "go-backend", false, "spawn this binary's foxy-backend worker instead of FoxyBin")
 	fs.StringVar(&opt.APIHost, "api-host", "127.0.0.1", "API bind host")
 	fs.StringVar(&opt.BindHost, "bind-host", "", "client bind host (default: detected)")
 	fs.IntVar(&opt.APIPort, "api-port", 8080, "API port")
@@ -149,6 +171,108 @@ func runGenProvider(args []string) {
 	_ = genprovider.Generate(opt)
 }
 
+func runURN(args []string) {
+	opt, err := urn.ParseArgs(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "urn:", err)
+		os.Exit(2)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := urn.Run(ctx, opt); err != nil {
+		fmt.Fprintln(os.Stderr, "urn:", err)
+		os.Exit(1)
+	}
+}
+
+func runRotateURN(args []string) {
+	fs := flag.NewFlagSet("rotate-urn", flag.ExitOnError)
+	api := fs.String("api", envOr("URN_API", "http://127.0.0.1:8090"), "urn pool API base")
+	uid := fs.String("uid", envOr("URN_UID", ""), "client uid to rotate")
+	timeout := fs.Duration("timeout", 180*time.Second, "per-request timeout")
+	fs.Parse(args)
+	if *uid == "" {
+		fmt.Fprintln(os.Stderr, "rotate-urn: --uid required")
+		os.Exit(2)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	hc := &http.Client{Timeout: *timeout}
+	res, err := urn.RotateURN(ctx, hc, *api, *uid)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "rotate-urn:", err)
+		os.Exit(1)
+	}
+	out, _ := json.Marshal(map[string]any{"uid": res.UID, "country": res.Country,
+		"proxy": res.Proxy, "port": res.Port, "backend_alive": res.BackendAlive})
+	fmt.Println(string(out))
+}
+
+func runUrnHub(args []string) {
+	fs := flag.NewFlagSet("urn-hub", flag.ExitOnError)
+	dir := fs.String("dir", ".", "directory holding hub.sqlite, pool.txt and hub-open.json")
+	db := fs.String("hub-db", "", "hub.sqlite path override")
+	pool := fs.String("pool", "", "seedphrase pool path override")
+	open := fs.String("open", "", "hub-open.json path override")
+	apiBase := fs.String("api-base", "", "URnetwork API base override")
+	fs.Parse(args)
+	cfg := urnhub.Default(*dir)
+	if *db != "" {
+		cfg.DBPath = *db
+	}
+	if *pool != "" {
+		cfg.PoolPath = *pool
+	}
+	if *open != "" {
+		cfg.OpenPath = *open
+	}
+	if *apiBase != "" {
+		cfg.APIBase = *apiBase
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	st, err := urnhub.Round(ctx, cfg)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "urn-hub:", err)
+		os.Exit(1)
+	}
+	fmt.Printf("round done: fetched %d, db %d, online %d, open %d, wall %ds\n",
+		st.Fetched, st.Total, st.Online, st.Open, st.Wall)
+}
+
+func runUrnSpeed(args []string) {
+	fs := flag.NewFlagSet("urn-speed", flag.ExitOnError)
+	dir := fs.String("dir", ".", "directory holding hub.sqlite and pool files")
+	db := fs.String("hub-db", "", "hub.sqlite path override")
+	poolDB := fs.String("pool-db", "", "urn pool db.sqlite path override")
+	urnproxy := fs.String("urnproxy", "", "urnproxy binary")
+	portBase := fs.Int("port-base", 0, "first scratch SOCKS port")
+	workers := fs.Int("workers", 0, "parallel probes")
+	fs.Parse(args)
+	cfg := urnspeed.Default(*dir)
+	if *db != "" {
+		cfg.DBPath = *db
+	}
+	if *poolDB != "" {
+		cfg.PoolDBPath = *poolDB
+	}
+	if *urnproxy != "" {
+		cfg.Urnproxy = *urnproxy
+	}
+	if *portBase != 0 {
+		cfg.PortBase = *portBase
+	}
+	if *workers != 0 {
+		cfg.Workers = *workers
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := urnspeed.Run(ctx, cfg); err != nil {
+		fmt.Fprintln(os.Stderr, "urn-speed:", err)
+		os.Exit(1)
+	}
+}
+
 func runWS(args []string) {
 	fs := flag.NewFlagSet("ws", flag.ExitOnError)
 	base := fs.String("base", "", "pool state dir (default: cwd)")
@@ -156,6 +280,8 @@ func runWS(args []string) {
 	publicHost := fs.String("public-host", "", "host shown in socks/http links")
 	port := fs.Int("port", 0, "API port (default 8094)")
 	uiToken := fs.String("ui-token", "", "dashboard path token; empty disables UI")
+	slotOffset := fs.Int("slot-offset", 0, "add to every slot/port number (shadow isolation)")
+	tunBase := fs.Int("tun-base", 200, "tun device number base")
 	fs.Parse(args)
 	opt := ws.DefaultOptions()
 	if *base != "" {
@@ -173,6 +299,8 @@ func runWS(args []string) {
 	if *uiToken != "" {
 		opt.UIToken = *uiToken
 	}
+	opt.SlotOffset = *slotOffset
+	opt.TunBase = *tunBase
 	srv, err := ws.New(opt)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ws:", err)
@@ -271,5 +399,5 @@ func envFloat(key string, def float64) float64 {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: ppc <command>")
-	fmt.Fprintln(os.Stderr, "commands: foxy, foxy-probe, ws, register, gen-provider, webui, mock-upstream [port], sanitize [root], version")
+	fmt.Fprintln(os.Stderr, "commands: foxy, foxy-probe, foxy-backend, urn, urn-hub, urn-speed, rotate-urn, ws, register, gen-provider, webui, mock-upstream [port], sanitize [root], version")
 }

@@ -35,6 +35,14 @@ var rules = []rule{
 	{"internal-host", regexp.MustCompile(`(?i)\b(?:sesame-1|oracle-tailscale|instabox-\d|sprite@|ubuntu@)\b`)},
 }
 
+// contractSymbols are names the Go port must keep because they are external
+// contracts (file names, source endpoints, provider APIs) frozen by R19. They
+// are allowed only in first-party internal/ Go code; vendored copies still hit.
+var contractSymbols = map[string]bool{
+	"serversse": true, "serversgp": true, "hub-gpcfg": true,
+	"proxycheck": true, "scamalytics": true,
+}
+
 var upstreamAllowlist = regexp.MustCompile(`100\.100\.100\.101|100\.64\.0\.0/10|pool-host\.example\.ts\.net|"seedphrase"|"password"|Environment=PUBLIC_HOST=|BUILD_COMMIT`)
 
 var firstPartyTop = map[string]bool{
@@ -115,6 +123,11 @@ func Scan(root string) ([]Hit, error) {
 				}
 				context := string(text[ctxStart:ctxEnd])
 				if !first {
+					goPort := strings.HasPrefix(filepath.ToSlash(rel), "internal/") &&
+						strings.HasSuffix(name, ".go")
+					if r.kind == "removed-source-symbol" && goPort && contractSymbols[snip] {
+						continue
+					}
 					switch r.kind {
 					case "removed-source-symbol", "pem", "token-prefix":
 						hits = append(hits, Hit{rel, line, r.kind, snip})

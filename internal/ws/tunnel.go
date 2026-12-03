@@ -41,7 +41,7 @@ func (t *Tunnel) Err() string { return t.lastErr }
 
 func (s *Server) startTunnel(slot int, nodeIP string, acct Account) *Tunnel {
 	t := &Tunnel{Slot: slot, NodeIP: nodeIP, Acct: acct, Label: labelOf(acct),
-		Dev: tunName(slot), InnerPort: s.opt.InnerBase + slot,
+		Dev: tunName(s.opt.TunBase, slot), InnerPort: s.opt.InnerBase + slot,
 		LogPath: filepath.Join(s.opt.LogDir, fmt.Sprintf("slot%d.log", slot)),
 		stop:    make(chan struct{})}
 	start := s.opt.StartTunnel
