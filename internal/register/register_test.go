@@ -11,7 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type stubCtrl struct {
@@ -237,4 +239,43 @@ func mustRead(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+// The Python tracker sleeps 1s between /connections polls and releases the
+// state lock; the port once locked s.mu without unlocking, so its second poll
+// deadlocked itself and every API handler after it (seen on the live host).
+func TestIdleTrackerThrottled(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		io.WriteString(w, `{"connections":[]}`)
+	}))
+	t.Cleanup(srv.Close)
+	state := filepath.Join(t.TempDir(), "register.json")
+	s := New(Options{State: state, API: srv.URL, Ports: []int{7911}, Bind: "127.0.0.1"})
+	if s.idleTick != time.Second {
+		t.Fatalf("idleTick = %v, want the Python 1s poll", s.idleTick)
+	}
+	s.idleTick = 20 * time.Millisecond
+	go s.idleTracker()
+	start := time.Now()
+	for calls.Load() < 3 && time.Since(start) < time.Second {
+		time.Sleep(5 * time.Millisecond)
+	}
+	done := make(chan int, 1)
+	go func() {
+		c, _ := call(s, "/status")
+		done <- c
+	}()
+	select {
+	case c := <-done:
+		if c != 200 {
+			t.Fatalf("/status = %d, want 200", c)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("/status blocked: idle tracker still holds s.mu")
+	}
+	if n := calls.Load(); n > 60 {
+		t.Fatalf("/connections polled %d times in ~1s, want the 20ms tick honoured", n)
+	}
 }

@@ -1,12 +1,18 @@
 package foxy
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -102,6 +108,45 @@ func TestRegisterPersistsAndReuses(t *testing.T) {
 	}
 }
 
+// A front that cannot bind must fail the register: another process owns the
+// port, and handing it out would send the client's traffic there (seen on the
+// live host, where WARP mihomo held the port).
+func TestRegisterFailsWhenFrontPortTaken(t *testing.T) {
+	p := newTestPool(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	p.opt.PublicBase = ln.Addr().(*net.TCPAddr).Port
+	for _, a := range []Account{{Token: "t1", QuotaLeft: 10}, {Token: "t2", QuotaLeft: 10},
+		{Token: "t3", QuotaLeft: 10}, {Token: "t4", QuotaLeft: 10}, {Token: "t5", QuotaLeft: 10}} {
+		_ = p.db.Do(func(conn *sql.DB) error {
+			_, err := conn.Exec("INSERT INTO accounts(token,state,quota_left) VALUES(?,?,?)",
+				a.Token, "free", a.QuotaLeft)
+			return err
+		})
+	}
+	rec := httptest.NewRecorder()
+	p.route(rec, httptest.NewRequest("GET", "/register?uid=u9", nil))
+	want := fmt.Sprintf("public port %d unavailable", p.opt.PublicBase)
+	if rec.Code != 500 || !contains(rec.Body.String(), want) {
+		t.Fatalf("code=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if p.storedInstance("u9") != nil || len(p.inst) != 0 {
+		t.Fatalf("failed register left an instance: stored=%+v live=%d", p.storedInstance("u9"), len(p.inst))
+	}
+	free := 0
+	for _, a := range p.accounts() {
+		if a.State == "free" {
+			free++
+		}
+	}
+	if free != 5 {
+		t.Fatalf("free accounts after failed register = %d, want 5", free)
+	}
+}
+
 func TestTokenGuardRedirect(t *testing.T) {
 	p := newTestPool(t)
 	p.opt.UIToken = "secret"
@@ -143,5 +188,136 @@ func TestSpawnReapsExitedBackend(t *testing.T) {
 	case <-backend.Done():
 	case <-time.After(2 * time.Second):
 		t.Fatal("Done never closed: child was not reaped")
+	}
+}
+
+// sleepBackend is a stand-in foxyvpn that ignores its flags and never listens.
+func sleepBackend(t *testing.T) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "foxyvpn")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexec sleep 60\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+// listenBackend is a stand-in foxyvpn: a SOCKS5 echo server on --listen.
+func listenBackend(t *testing.T) string {
+	t.Helper()
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	bin := filepath.Join(t.TempDir(), "foxyvpn")
+	script := "#!/bin/sh\nwhile [ $# -gt 0 ]; do case $1 in --listen) L=$2; shift;; esac; shift; done\nexec " + py + ` -c '
+import socket, sys, threading, time
+def serve(c):
+    try:
+        def need(n):
+            d = b""
+            while len(d) < n:
+                x = c.recv(n - len(d))
+                if not x:
+                    raise EOFError
+                d += x
+            return d
+        need(2); need(need(1)[0]); c.sendall(b"\x05\x00")
+        h = need(4)
+        need({1: 4, 4: 16}.get(h[3]) or need(1)[0]); need(2)
+        c.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+        while True:
+            d = c.recv(4096)
+            if not d:
+                break
+            c.sendall(d)
+    except Exception:
+        pass
+    c.close()
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+host, port = sys.argv[1].rsplit(":", 1); s.bind((host, int(port))); s.listen(16)
+def accept_loop():
+    while True:
+        c, _ = s.accept()
+        threading.Thread(target=serve, args=(c,), daemon=True).start()
+threading.Thread(target=accept_loop, daemon=True).start()
+time.sleep(60)
+' "$L"
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+// A replacement that does not come up must leave the client on the old
+// backend, as Python does; the port once moved on and stranded it.
+func TestRotateKeepsOldBackendWhenReplacementNotReady(t *testing.T) {
+	p := newTestPool(t)
+	p.opt.FoxyBin = sleepBackend(t)
+	in, err := p.register("u", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, oldPort := in.backend, in.InternalPort
+	got, ok := p.rotate("u", "JP", "")
+	if ok || got.backend != old || got.InternalPort != oldPort {
+		t.Fatalf("ok=%v old-kept=%v port=%d want %d", ok, got.backend == old, got.InternalPort, oldPort)
+	}
+	select {
+	case <-old.Done():
+		t.Fatal("old backend was stopped")
+	default:
+	}
+}
+
+// A replaced backend with no tunnel on it is stopped at once, not after the
+// five-minute drain (Python retire_backend).
+func TestRotateRetiresIdleBackendAtOnce(t *testing.T) {
+	p := newTestPool(t)
+	p.opt.FoxyBin = listenBackend(t)
+	in, err := p.register("u", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := in.backend
+	if _, ok := p.rotate("u", "JP", ""); !ok {
+		t.Fatal("rotate failed")
+	}
+	select {
+	case <-old.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("idle replaced backend still running")
+	}
+}
+
+// Close must also stop a replaced backend that is still draining.
+func TestCloseStopsDrainingBackend(t *testing.T) {
+	p := newTestPool(t)
+	p.opt.FoxyBin = listenBackend(t)
+	in, err := p.register("u", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := net.Dial("tcp", net.JoinHostPort(p.opt.BindHost, strconv.Itoa(in.PublicPort)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.Write([]byte{5, 1, 0})
+	io.ReadFull(c, make([]byte, 2))
+	c.Write([]byte{5, 1, 0, 1, 127, 0, 0, 1, 0, 80})
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(c, reply); err != nil || !bytes.Equal(reply, []byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}) {
+		t.Fatalf("socks reply=%v err=%v, want the tunnel", reply, err)
+	}
+	old := in.backend
+	if _, ok := p.rotate("u", "JP", ""); !ok {
+		t.Fatal("rotate failed")
+	}
+	p.Close()
+	select {
+	case <-old.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close left the draining backend running")
 	}
 }

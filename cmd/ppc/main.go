@@ -86,6 +86,10 @@ func main() {
 		fs := flag.NewFlagSet("mock-foxy-backend", flag.ExitOnError)
 		listen := fs.String("listen", "127.0.0.1:0", "SOCKS listen address")
 		status := fs.String("status-file", "", "status JSON path")
+		// The pool always passes these; the mock ignores them.
+		fs.String("session-token", "", "ignored")
+		fs.String("proxy", "", "ignored")
+		fs.String("country", "", "ignored")
 		fs.Parse(os.Args[2:])
 		if err := mockfoxy.Run(*listen, *status); err != nil {
 			fmt.Fprintln(os.Stderr, "mock-foxy-backend:", err)

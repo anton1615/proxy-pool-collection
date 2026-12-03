@@ -97,9 +97,10 @@ type Pool struct {
 	db     *store.DB
 	events *eventlog.Log
 
-	mu      sync.Mutex
-	inst    map[string]*Instance
-	backoff map[string]int
+	mu       sync.Mutex
+	inst     map[string]*Instance
+	backoff  map[string]int
+	retiring []*supervise.Proc
 
 	healAt map[string]time.Time
 
@@ -232,6 +233,9 @@ func (p *Pool) Close() error {
 		for _, in := range p.inst {
 			p.stopLocked(in)
 		}
+		for _, old := range p.retiring {
+			old.Stop(retireStop)
+		}
 		p.mu.Unlock()
 		p.events.Close()
 		p.db.Close()
@@ -309,7 +313,17 @@ func (p *Pool) register(uid, country, proxy string) (*Instance, error) {
 		return nil, err
 	}
 	p.inst[uid] = in
-	p.bindLocked(in)
+	if p.bindLocked(in); in.front == nil {
+		// No front means another process owns the port; handing it out would
+		// send the client there (Python raises from front.start()).
+		delete(p.inst, uid)
+		p.releaseLocked(in.Tokens)
+		_ = p.db.Do(func(conn *sql.DB) error {
+			_, err := conn.Exec("DELETE FROM instances WHERE uid=?", uid)
+			return err
+		})
+		return nil, fmt.Errorf("public port %d unavailable", in.PublicPort)
+	}
 	return in, nil
 }
 
@@ -345,23 +359,48 @@ func (p *Pool) rotate(uid, country, proxy string) (*Instance, bool) {
 		return nil, false
 	}
 	in.Country, in.Proxy = country, proxy
-	old := in.backend
+	old, oldPort, oldWhy := in.backend, in.InternalPort, in.Why
 	in.InternalPort = p.nextPortLocked("internal_port", p.opt.InternalBase)
 	if !p.spawnLocked(in, in.Tokens, "rotate_upstream") {
-		return in, true
+		// Keep serving on the old backend, as Python does when the
+		// replacement does not come up.
+		if in.backend != old {
+			in.backend.Stop(retireStop)
+		}
+		in.backend, in.InternalPort, in.Why = old, oldPort, oldWhy
+		return in, false
 	}
-	go retire(old)
+	go p.retire(in, old)
 	in.RotatedAt = now()
 	_ = p.putStored(in)
 	return in, true
 }
 
-func retire(old *supervise.Proc) {
+// retire stops a replaced backend: at once when no tunnel still rides it,
+// else after swapDrain (Python retire_backend). Close stops pending ones.
+func (p *Pool) retire(in *Instance, old *supervise.Proc) {
 	if old == nil {
 		return
 	}
-	time.Sleep(swapDrain)
+	p.mu.Lock()
+	p.retiring = append(p.retiring, old)
+	busy := in.front != nil && in.front.RelayCount() > 0
+	p.mu.Unlock()
+	if busy {
+		select {
+		case <-time.After(swapDrain):
+		case <-old.Done():
+		}
+	}
 	old.Stop(retireStop)
+	p.mu.Lock()
+	for i, x := range p.retiring {
+		if x == old {
+			p.retiring = append(p.retiring[:i], p.retiring[i+1:]...)
+			break
+		}
+	}
+	p.mu.Unlock()
 }
 
 // bindLocked starts the front and a backend. Caller holds p.mu.
@@ -1022,15 +1061,18 @@ func (p *Pool) rotateTokensLocked(in *Instance) bool {
 }
 
 func (p *Pool) swapTokensLocked(in *Instance, tokens []string) bool {
-	old := in.backend
+	old, oldPort, oldWhy := in.backend, in.InternalPort, in.Why
 	oldTokens := in.Tokens
 	in.InternalPort = p.nextPortLocked("internal_port", p.opt.InternalBase)
 	in.Tokens = tokens
 	if !p.spawnLocked(in, tokens, "rotate_tokens") {
-		in.Tokens = oldTokens
+		if in.backend != old {
+			in.backend.Stop(retireStop)
+		}
+		in.backend, in.InternalPort, in.Tokens, in.Why = old, oldPort, oldTokens, oldWhy
 		return false
 	}
-	go retire(old)
+	go p.retire(in, old)
 	in.RotatedAt = now()
 	_ = p.putStored(in)
 	return true

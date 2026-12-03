@@ -62,6 +62,9 @@ type Server struct {
 	logSink func(string)
 	now     func() time.Time
 	rand    *rand.Rand
+
+	// idleTick spaces /connections polls (the Python tracker sleeps 1s).
+	idleTick time.Duration
 }
 
 // New builds the API; state defaults to the shipped register.json.
@@ -96,7 +99,7 @@ func New(opt Options) *Server {
 	if opt.ReqGrace == 0 {
 		opt.ReqGrace = 30
 	}
-	return &Server{opt: opt, state: map[string]Client{}, idle: map[string]*tracker{},
+	return &Server{opt: opt, state: map[string]Client{}, idle: map[string]*tracker{}, idleTick: time.Second,
 		client:  &http.Client{Timeout: 20 * time.Second},
 		logSink: func(s string) { fmt.Println(s) },
 		now:     time.Now, rand: rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0x9e3779b97f4a7c15))}
@@ -491,7 +494,9 @@ func (s *Server) idleTracker() {
 					delete(s.idle, id)
 				}
 			}
+			s.mu.Unlock()
 		}
+		time.Sleep(s.idleTick)
 	}
 }
 

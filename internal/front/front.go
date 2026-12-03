@@ -185,6 +185,13 @@ func (s *Server) KillIdle(reqGrace, respGrace time.Duration) int {
 	return n
 }
 
+// RelayCount is the number of live tunnels on this port.
+func (s *Server) RelayCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.reqs)
+}
+
 // FailCounts returns the accumulated failure map (per-port delta window).
 func (s *Server) FailCounts() map[string]int {
 	s.failMu.Lock()
@@ -304,35 +311,14 @@ func (s *Server) socks(conn net.Conn, br *bufio.Reader, tgt Target) (net.Conn, e
 		}
 		return nil, errors.New(label)
 	}
-	// The backend's own reply is relayed verbatim by the caller, matching the
-	// Python front: request is replayed with the last byte unchanged.
-	if _, err := back.Write(append([]byte{5, 1, 0}, encodeAddr(host, port)...)); err != nil {
-		s.fail(FailBackendLost)
+	if err := socks5Dial(back, host, port, s.SOCKSReplyLimit); err != nil {
+		// Python answers every inner failure with the fixed REP=5 reply.
+		s.fail(err.Error())
 		back.Close()
-		return nil, err
-	}
-	if n := br.Buffered(); n > 0 {
-		early := make([]byte, n)
-		if _, err := io.ReadFull(br, early); err == nil {
-			if _, err := back.Write(early); err != nil {
-				back.Close()
-				return nil, err
-			}
-		}
-	}
-	reply := make([]byte, 10)
-	if _, err := io.ReadFull(back, reply); err != nil {
-		s.fail(FailBackendLost)
-		back.Close()
-		return nil, err
-	}
-	if reply[1] != 0 {
-		s.fail("refused:" + strconv.Itoa(int(reply[1])))
-		if _, werr := conn.Write(reply); werr != nil {
+		if _, werr := conn.Write(FailReply); werr != nil {
 			return nil, werr
 		}
-		back.Close()
-		return nil, errors.New("refused")
+		return nil, err
 	}
 	if _, err := conn.Write(SuccessReply); err != nil {
 		back.Close()
@@ -354,6 +340,11 @@ func (s *Server) connect(conn net.Conn, br *bufio.Reader, tgt Target, first byte
 		s.fail(FailNotProxy)
 		return nil, errors.New("not connect")
 	}
+	host, port, ok := connectTarget(head)
+	if !ok {
+		s.fail(FailConnectHandshake)
+		return nil, errors.New("bad connect target")
+	}
 	back, label := s.dial(tgt)
 	if back == nil {
 		s.fail(label)
@@ -362,8 +353,12 @@ func (s *Server) connect(conn net.Conn, br *bufio.Reader, tgt Target, first byte
 		}
 		return nil, errors.New(label)
 	}
-	if _, err := back.Write([]byte(head)); err != nil {
+	if err := socks5Dial(back, host, port, s.SOCKSReplyLimit); err != nil {
+		s.fail(err.Error())
 		back.Close()
+		if _, werr := conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")); werr != nil {
+			return nil, werr
+		}
 		return nil, err
 	}
 	if len(leftover) > 0 {
@@ -371,12 +366,6 @@ func (s *Server) connect(conn net.Conn, br *bufio.Reader, tgt Target, first byte
 			back.Close()
 			return nil, err
 		}
-	}
-	reply := make([]byte, 39)
-	if _, err := io.ReadFull(back, reply); err != nil {
-		s.fail(FailBackendLost)
-		back.Close()
-		return nil, err
 	}
 	if _, err := conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 		back.Close()
@@ -471,6 +460,63 @@ func isTimeout(err error) bool {
 		return true
 	}
 	return false
+}
+
+// handshakeError is a failed inner SOCKS5 handshake; label is its event reason.
+type handshakeError struct{ label string }
+
+func (e *handshakeError) Error() string { return e.label }
+
+// socks5Dial drives the backend's inner SOCKS5 handshake like the Python
+// front: greeting and its 2-byte reply, then the request and its 10-byte reply.
+func socks5Dial(back net.Conn, host string, port uint16, limit time.Duration) error {
+	_ = back.SetDeadline(time.Now().Add(limit))
+	defer back.SetDeadline(time.Time{})
+	if _, err := back.Write([]byte{5, 1, 0}); err != nil {
+		return &handshakeError{label: FailBackendLost}
+	}
+	greet := make([]byte, 2)
+	if _, err := io.ReadFull(back, greet); err != nil {
+		return &handshakeError{label: replyLabel(err, FailGreetTimeout)}
+	}
+	if greet[0] != 5 {
+		return &handshakeError{label: FailGreetBad}
+	}
+	if _, err := back.Write(append([]byte{5, 1, 0}, encodeAddr(host, port)...)); err != nil {
+		return &handshakeError{label: FailBackendLost}
+	}
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(back, reply); err != nil {
+		return &handshakeError{label: replyLabel(err, FailConnectTimeout)}
+	}
+	if reply[1] != 0 {
+		return &handshakeError{label: "refused:" + strconv.Itoa(int(reply[1]))}
+	}
+	return nil
+}
+
+func replyLabel(err error, timeout string) string {
+	if isTimeout(err) {
+		return timeout
+	}
+	return FailBackendLost
+}
+
+// connectTarget parses the host:port of a CONNECT request line.
+func connectTarget(head string) (string, uint16, bool) {
+	parts := strings.Fields(strings.SplitN(head, "\r\n", 2)[0])
+	if len(parts) < 2 {
+		return "", 0, false
+	}
+	host, portS, err := net.SplitHostPort(parts[1])
+	if err != nil {
+		return "", 0, false
+	}
+	port, err := strconv.ParseUint(portS, 10, 16)
+	if err != nil {
+		return "", 0, false
+	}
+	return host, uint16(port), true
 }
 
 func readAddr(br *bufio.Reader, atyp byte) (string, uint16, error) {
