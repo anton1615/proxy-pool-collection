@@ -25,6 +25,7 @@ PY = sys.executable
 PY_EXE = r"python[0-9.]*$"
 PORTS = {"alpha": 18100, "beta": 18101, "gamma": 18102, "delta": 18103, "plain": 18104}
 CHILD = "sleep 987.654"
+STUBBORN = "sleep 765.432"
 ROWS = [(1, "a"), (2, "b")]
 CFG = '{"who": "python"}\n'
 
@@ -76,7 +77,7 @@ def main():
         print(exc, flush=True)
         return 1
     finally:
-        for pattern in (r"poolsvc-sup\.sh$", r"delta-svc\.sh$", r"fakeunit\.py (py|go) ", CHILD):
+        for pattern in (r"poolsvc-sup\.sh$", r"delta-svc\.sh$", r"fakeunit\.py (py|go) ", CHILD, STUBBORN):
             subprocess.run(["pkill", "-9", "-f", "--", pattern], capture_output=True)
         shutil.rmtree(tmp, ignore_errors=True)
     return 0
@@ -86,9 +87,11 @@ def scenarios(tmp, root, logs, state):
     unit = f"{PY} {FAKE}"
     delta = tmp / "delta-svc.sh"
     delta.write_text("#!/bin/bash\n"
-                     f"while :; do {unit} py delta {PORTS['delta']} --exit-after \"$(cat {tmp}/round-delta)\"; sleep 1; done\n")
+                     f"while :; do {unit} py delta {PORTS['delta']} --exit-after \"$(cat {tmp}/round-delta)\"; "
+                     f"sleep \"$(cat {tmp}/sleep-delta)\"; done\n")
     delta.chmod(0o755)
     (tmp / "round-delta").write_text("3")
+    (tmp / "sleep-delta").write_text("1")
 
     def match(name, kind):
         return {"py" if kind == "py" else "go": rf"fakeunit\.py {kind} {name} [0-9]+",
@@ -114,7 +117,7 @@ def scenarios(tmp, root, logs, state):
         "alpha": role("alpha", state=[str(db), str(cfg)]),
         "beta": role("beta"),
         "gamma": role("gamma"),
-        "delta": {**role("delta", drain=True, drain_wait=3), "py": r"delta-svc\.sh$", "py_exe": r"^bash$", "py_has": "delta-svc.sh"},
+        "delta": {**role("delta", drain=True, drain_wait=12), "py": r"delta-svc\.sh$", "py_exe": r"^bash$", "py_has": "delta-svc.sh"},
     }))
     sup = tmp / "poolsvc-sup.sh"
     def ensure(name, extra=""):
@@ -230,19 +233,39 @@ def scenarios(tmp, root, logs, state):
     check("gamma back on Python again", wait_for(lambda: on("gamma", "py"), what="gamma on py"))
     (tmp / "fail-health-gamma").unlink()
 
+    print("-- rollback under a running supervisor")
+    touch("stubborn-go-gamma")
+    sw("to-go", "gamma")
+    check("gamma on go, its child ignores TERM", wait_for(lambda: on("gamma", "go"), what="gamma on go") and running(STUBBORN))
+    restarts = sup_log().count("restart gamma-go")
+    sw("to-py", "gamma")
+    check("supervisor started no second Go unit on the way out", sup_log().count("restart gamma-go") == restarts, sup_log()[-300:])
+    check("gamma back on Python, child reaped",
+          on("gamma", "py") and not running(r"fakeunit\.py go gamma") and wait_for(lambda: not running(STUBBORN), what="child reaped"))
+    (tmp / "stubborn-go-gamma").unlink()
+
     print("-- draining loop role")
     sw("to-go", "delta")
     check("delta on go after its round finished", wait_for(lambda: on("delta", "go"), what="delta on go"))
     check("python delta and its loop gone", not running(r"fakeunit\.py py delta") and not running(r"delta-svc\.sh$"))
     sw("to-py", "delta")
     check("delta back on Python", wait_for(lambda: on("delta", "py"), what="delta on py"))
+    (tmp / "sleep-delta").write_text("60")
+    wait_for(lambda: running(r"^sleep 60$"), what="delta sleeping between rounds")
+    t0 = time.time()
+    sw("to-go", "delta")
+    took = time.time() - t0
+    check("a sleep between rounds does not hold the switch", on("delta", "go") and took < 10, f"{took:.1f}s")
+    sw("to-py", "delta")
+    check("delta back on Python after the short switch", wait_for(lambda: on("delta", "py"), what="delta on py"))
+    (tmp / "sleep-delta").write_text("1")
     (tmp / "round-delta").write_text("60")
     wait_for(lambda: running(r"fakeunit\.py py delta [0-9]+ --exit-after 60$"), what="a long delta round")
     t0 = time.time()
     sw("to-go", "delta")
     took = time.time() - t0
     check("a round that will not finish is killed after drain_wait",
-          on("delta", "go") and not running(r"fakeunit\.py py delta") and 3 <= took < 30, f"{took:.1f}s")
+          on("delta", "go") and not running(r"fakeunit\.py py delta") and 12 <= took < 30, f"{took:.1f}s")
     sw("to-py", "delta")
     check("delta back on Python", wait_for(lambda: on("delta", "py"), what="delta on py"))
     (tmp / "round-delta").write_text("3")
@@ -288,6 +311,16 @@ def scenarios(tmp, root, logs, state):
     sw("pattern", "go", "plain", expect=1)
     check("no Go pattern for a role ppc-switch does not own", True)
     check("plain unit never restarted", get(PORTS["plain"])[1]["pid"] == plain_pid)
+
+    print("-- a role that finished no round is not ok")
+    data = json.loads(roles_file.read_text())
+    data["gamma"].update(probe="gen", marker=str(tmp / "marker"))
+    roles_file.write_text(json.dumps(data))
+    touch("marker")
+    out = sw("trial", "--roles", "gamma", "--minutes", "0.1", "--interval", "1", "--id", "t4", expect=1)
+    d = json.load(open(root / "trials" / "t4" / "summary.json"))["detail"]["gamma"]
+    check("no round on Go reads unproven, not ok", d["status"] == "unproven" and "no round completed" in d["fail"], out)
+    check("gamma back on Python", on("gamma", "py"))
 
 
 if __name__ == "__main__":

@@ -23,9 +23,9 @@ Go is a mode file plus a running `ppc` process.
 
 Any failed step rolls the role back to Python before returning non-zero.
 
-`ppc-switch to-py ROLE [--restore]` stops the Go unit, drops the mode file, and
-runs one supervisor pass, which restarts the Python unit. `--restore` also puts
-the newest snapshot back.
+`ppc-switch to-py ROLE [--restore]` holds the role, stops the Go unit, drops
+the mode file, and runs one supervisor pass, which restarts the Python unit.
+`--restore` also puts the newest snapshot back.
 
 A role on `go` is tied to a **lease**. `trial` renews its leases while it runs;
 if the trial process dies, the supervisor rolls every leased role back within
@@ -55,9 +55,14 @@ proxied routes for the webui; a finished round for the hubs and the provider; a
 growing log for the speed daemons.
 
 It rolls a role back on a panic in the Go log, three restarts, two samples not
-running, three failing health samples, three failing probes, or no finished
-round in time. A probe that already fails on Python during the baseline never
-triggers a rollback for that role; it is reported instead.
+running, three failing health samples, three failing port or webui probes, no
+finished round in time, or a speed daemon log silent for ten minutes. A probe
+that already fails on Python during the baseline never triggers a rollback for
+that role; it is reported instead.
+
+A role still on Go when the window ends reads `ok`, or `unproven` when it
+finished no round (hubs, provider) or its log never grew (speed daemons).
+`unproven` ends the trial non-zero.
 
 The report prints at the end and is saved to
 `/var/lib/poolsvc/trials/ID/summary.json` with the raw samples beside it.

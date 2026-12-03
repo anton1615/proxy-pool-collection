@@ -104,7 +104,7 @@ def default_roles():
             py=r"vpngate-speed\.py$", py_exe=PY, py_has="vpngate-speed.py",
             go=r"ppc vpngate-speed", pre="set -a; . /etc/vpngate-speed/peer.env; set +a",
             env={"SPEED_LOAD_LIMIT": "40", "SPEED_PARALLEL": "8"},
-            cmd=["nice", "-n", "19", PPC, "vpngate-speed"], settle=20, probe="log"),
+            cmd=["nice", "-n", "19", PPC, "vpngate-speed"], settle=20, probe="log", stall=600),
         "urn-hub": dict(
             py=r"urn-hub-svc\.sh$", py_exe=BASH, py_has="urn-hub-svc.sh",
             cwd=URN, loop=[PPC, "urn-hub", "--dir", URN], every=1800, drain=True,
@@ -114,7 +114,7 @@ def default_roles():
             go=r"ppc urn-speed --dir", pre="mkdir -p /tmp/urnspd",
             env={"URNPROXY": "/tmp/pools/urn/urnproxy", "SPEED_DAILY_GB": "0", "SPEED_MEASURE_FRACTION": "0.02",
                  "SPEED_LOAD_LIMIT": "40", "SPEED_WORKERS": "3"},
-            cmd=[PPC, "urn-speed", "--dir", URN], settle=20, probe="log"),
+            cmd=[PPC, "urn-speed", "--dir", URN], settle=20, probe="log", stall=600),
         "windscribe": dict(
             py=r"wspool\.py", py_exe=PY, py_has="wspool.py",
             go=r"ppc ws$", cwd=WS, port="public_port",
@@ -272,6 +272,11 @@ def stop_pids(pids, grace):
     return [p for p in pids if alive(p)]
 
 
+def is_sleep(pid):
+    argv = cmdline(pid)
+    return bool(argv) and os.path.basename(argv[0]) == "sleep"
+
+
 def stop_unit(name, kind):
     """Stop a role's unit and the children it leaves behind. Returns (survivors, ports still listening).
 
@@ -282,7 +287,8 @@ def stop_unit(name, kind):
     kids = {(int(p), start_ticks(p)) for m in mains for p in descendants(m)}
     if mains and r.get("drain"):
         stop_pids(mains, 20)
-        wait_gone([p for p, _ in kids], r.get("drain_wait", 900))
+        # A round may finish; a sleep between rounds would only make the switch wait.
+        wait_gone([p for p, _ in kids if not is_sleep(p)], r.get("drain_wait", 900))
     left = stop_pids(mains, r.get("term", 30))
     left += stop_pids([p for p, t in kids if t and start_ticks(p) == t], 15)
     ports = set(r.get("ports") or [])
@@ -500,8 +506,14 @@ def switch_to_go(name, lease, trial):
 
 
 def switch_to_py(name, restore, do_pass, reason):
+    m = read_mode(name)
+    if m["mode"] == GO:
+        # Hold before the stop: a Go unit half gone under mode go gets a successor from the supervisor.
+        write_mode(name, HOLD, DEFAULT_LEASE, m.get("trial", ""))
     left, busy = stop_unit(name, "go")
     if left or busy:
+        if m["mode"] == GO:
+            write_mode(name, GO, max(0, int(m["lease"]) - int(time.time())) if m.get("lease") else 0, m.get("trial", ""))
         # Leave the mode alone: with the Go unit still alive, starting Python beside it helps nobody.
         event("to-py", role=name, ok=False, reason=reason, left=left, busy=busy)
         return False, f"Go unit still holds {left or busy}"
@@ -625,9 +637,11 @@ def probe(name, ctx, unit):
     if kind == "log":
         path = unit_log(name, unit)
         size = os.path.getsize(path) if os.path.exists(path) else 0
-        ok = size > ctx.get("log_size", 0)
-        ctx["log_size"] = max(size, ctx.get("log_size", 0))
-        return ok, f"log {size} bytes"
+        was = ctx.get("log_size", ctx.get("log_off", 0))
+        if size > was:
+            ctx["grew"] = time.time()
+        ctx["log_size"] = max(size, was)
+        return size > was, f"log {size} bytes"
 
 
 def trial(args):
@@ -685,6 +699,7 @@ def trial(args):
             S["probe"][0 if ok else 1] += 1
             S["probe_fail"] = 0 if ok else S["probe_fail"] + 1
             S["last_probe"] = why
+        stall = role(n).get("stall")
         first = role(n).get("first_round")
         if hit:
             S["fail"] = f"go log: {hit.group(0).strip()}"
@@ -698,9 +713,20 @@ def trial(args):
             S["fail"] = f"probe failing 3x: {S['last_probe']}"
         elif first and time.time() - ctx[n]["since"] > first and not ctx[n]["round_seen"]:
             S["fail"] = f"no completed round {first}s after switch"
+        elif stall and time.time() - ctx[n].get("grew", ctx[n]["since"]) > stall:
+            S["fail"] = f"log silent {stall}s"
         if S["fail"]:
             say(f"{n}: ROLLBACK -- {S['fail']}")
             leave(n, "rolled-back", S["fail"])
+
+    def unproven(n):
+        """Why a role that outlived its window is not shown working yet."""
+        r, c = role(n), ctx[n]
+        if r.get("probe") in ("hub", "gen") and not c["round_seen"]:
+            return f"no round completed in {(time.time() - c['since']) / 60:.0f} min on Go"
+        if r.get("stall") and "grew" not in c:
+            return "log never grew on Go"
+        return ""
 
     stop = threading.Event()
 
@@ -722,7 +748,7 @@ def trial(args):
             time.sleep(min(args.interval, max(0, end - time.time())))
         for n in names:
             tried = sum(st[n]["probe_base"])
-            reliable[n] = tried and st[n]["probe_base"][0] / tried >= 0.5
+            reliable[n] = role(n).get("probe") in DETERMINISTIC and tried and st[n]["probe_base"][0] / tried >= 0.5
             say(f"  {n}: python probe {st[n]['probe_base'][0]}/{tried}, rss {mb(st[n]['py_rss'])} MB")
     else:
         reliable.update({n: role(n).get("probe") in DETERMINISTIC for n in names})
@@ -748,7 +774,9 @@ def trial(args):
     stop.set()
     for n in names:
         if st[n]["status"] == "go":
-            leave(n, "ok", "trial end")
+            gap = unproven(n)
+            st[n]["fail"] = gap
+            leave(n, "unproven" if gap else "ok", gap or "trial end")
 
     rows = [f"trial {tid}: {args.minutes} min on Go, baseline {args.baseline} min",
             f"{'role':<19} {'result':<14} {'go min':>6} {'rss py MB':>9} {'rss go MB':>9} {'cpu%':>5} "

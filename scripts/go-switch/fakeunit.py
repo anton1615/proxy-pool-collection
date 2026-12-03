@@ -7,8 +7,8 @@ KIND is py or go. Behaviour switches are empty files in the directory FAKE_FLAGS
 names (next to this script when unset), so a test can change a unit between runs
 without touching its command line: fail-go-ROLE (a go unit that exits at once),
 fail-health-ROLE (/health answers 500), fail-probe-ROLE (/probe answers 500),
-crash-go-ROLE (a go unit that dies after 3s). --child leaves a `sleep` behind
-when the unit dies.
+crash-go-ROLE (a go unit that dies after 3s), stubborn-go-ROLE (a go unit
+whose child ignores TERM). --child leaves a `sleep` behind when the unit dies.
 """
 
 import http.server
@@ -25,6 +25,8 @@ flags = set(os.listdir(os.environ.get("FAKE_FLAGS") or os.path.dirname(os.path.a
 if kind == "go" and f"fail-go-{role}" in flags:
     sys.exit(1)
 child = subprocess.Popen(["sleep", "987.654"]) if "--child" in opts else None
+if kind == "go" and f"stubborn-go-{role}" in flags:
+    child = subprocess.Popen(["sh", "-c", 'trap "" TERM; exec sleep 765.432'])
 if "--ignore-term" in opts:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 if "--exit-after" in opts:
