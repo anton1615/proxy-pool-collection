@@ -106,6 +106,19 @@ func TestRenderGPNeedsConfig(t *testing.T) {
 	}
 }
 
+func TestNumbersPrintLikePython(t *testing.T) {
+	raw := []json.RawMessage{
+		[]byte(`{"ip":"9.9.9.11","p":443,"k":"t","sc":5,"r":5,"cc":"fr","pi":9,"sp":43.0,"f":"00"}`),
+		[]byte(`{"ip":"9.9.9.12","p":443,"k":"t","sc":5,"r":6,"cc":"fr","pi":1,"sp":15,"f":"00"}`),
+	}
+	got := Render(Clean(raw), Template{Cipher: "AES-128-CBC", Auth: "SHA1"}, nil)
+	for _, want := range []string{"# tcp sc=5 risk=5 ping=9 speed=43.0Mbps", "# tcp sc=5 risk=6 ping=1 speed=15Mbps"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+}
+
 func TestGenerateMissingSourceKeepsFile(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "hub-nodes.yaml")

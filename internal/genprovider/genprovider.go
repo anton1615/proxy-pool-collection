@@ -57,8 +57,8 @@ type rawNode struct {
 	Sc json.RawMessage `json:"sc"`
 	R  json.RawMessage `json:"r"`
 	CC string          `json:"cc"`
-	PI any             `json:"pi"`
-	SP any             `json:"sp"`
+	PI json.RawMessage `json:"pi"`
+	SP json.RawMessage `json:"sp"`
 	F  string          `json:"f"`
 }
 
@@ -68,6 +68,7 @@ func Defaults() Options {
 		Source:  "/var/lib/vpngate-hub/publish/hub-nodes.json",
 		Out:     "providers/hub-nodes.yaml",
 		API:     "http://127.0.0.1:7910",
+		GPCfg:   "/var/lib/vpngate-hub/publish/hub-gpcfg.json",
 		OVPN:    "ovpn-template.json",
 		LogSink: func(s string) { fmt.Fprintln(os.Stderr, s) },
 		HTTP:    &http.Client{Timeout: 15 * time.Second},
@@ -113,7 +114,7 @@ func Clean(raw []json.RawMessage) []Node {
 			cc = "UN"
 		}
 		out = append(out, Node{IP: n.IP, Port: port, Kind: n.K, Sc: sc,
-			Risk: risk, CC: cc, PI: n.PI, SP: n.SP})
+			Risk: risk, CC: cc, PI: pyNum(n.PI), SP: pyNum(n.SP)})
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Risk != out[j].Risk {
@@ -131,6 +132,27 @@ func Clean(raw []json.RawMessage) []Node {
 		dedup = append(dedup, n)
 	}
 	return dedup
+}
+
+// pyNum prints a node's pi or sp as the script's "%s" does. Python reads a whole
+// number as an int and any other spelling as a float, whose repr keeps a point or an exponent.
+func pyNum(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	switch {
+	case s == "" || s == "null":
+		return "None"
+	case strings.HasPrefix(s, `"`) || !strings.ContainsAny(s, ".eE"):
+		return strings.Trim(s, `"`)
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return s
+	}
+	s = strconv.FormatFloat(f, 'g', -1, 64)
+	if !strings.ContainsAny(s, ".eE") {
+		s += ".0"
+	}
+	return s
 }
 
 func intField(raw json.RawMessage) (int, bool) {

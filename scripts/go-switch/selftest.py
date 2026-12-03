@@ -27,6 +27,7 @@ PORTS = {"alpha": 18100, "beta": 18101, "gamma": 18102, "delta": 18103, "plain":
 CHILD = "sleep 987.654"
 STUBBORN = "sleep 765.432"
 ROWS = [(1, "a"), (2, "b")]
+WAL_ROWS = [(1, "A"), (2, "B")]
 CFG = '{"who": "python"}\n'
 
 
@@ -59,7 +60,7 @@ def check(label, ok, detail=""):
 
 
 def rows(path):
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)    # read-only, so closing never checkpoints a snapshot
     try:
         return conn.execute("select id, v from t order by id").fetchall()
     finally:
@@ -109,7 +110,12 @@ def scenarios(tmp, root, logs, state):
     conn = sqlite3.connect(db)
     conn.executescript("create table t(id integer primary key, v text);\n"
                        + "".join(f"insert into t values ({i}, '{v}');\n" for i, v in ROWS))
-    conn.close()
+    # The upper-case rows sit only in the wal: keeper holds a read transaction, so no close ever checkpoints it.
+    keeper = sqlite3.connect(db, isolation_level=None)
+    keeper.execute("pragma journal_mode=wal")
+    keeper.execute("update t set v = upper(v)")
+    keeper.execute("begin")
+    keeper.execute("select count(*) from t").fetchone()
     cfg.write_text(CFG)
     os.chmod(cfg, 0o600)
     roles_file = tmp / "roles.json"
@@ -169,7 +175,8 @@ def scenarios(tmp, root, logs, state):
     mode = (root / "mode" / "alpha").read_text().splitlines()
     check("mode file says go with a lease", mode[0] == "go" and mode[1].startswith("lease="), str(mode))
     snap = sorted((root / "snap" / "alpha").iterdir())[-1]
-    check("snapshot holds the sqlite rows", rows(snap / "alpha.sqlite") == ROWS)
+    wal = (snap / "alpha.sqlite-wal").stat().st_size
+    check("snapshot holds the sqlite rows and the wal they live in", wal > 0 and rows(snap / "alpha.sqlite") == WAL_ROWS)
     check("snapshot holds the json", (snap / "alpha.json").read_text() == CFG)
     check("event logged", '"action": "to-go"' in (root / "events.jsonl").read_text())
     check("plain unit untouched", get(PORTS["plain"])[1]["pid"] == plain_pid)
@@ -195,7 +202,7 @@ def scenarios(tmp, root, logs, state):
     check("alpha answers as py after to-py", wait_for(lambda: on("alpha", "py"), what="alpha on py"))
     check("go alpha gone", not running(r"fakeunit\.py go alpha"))
     check("mode file removed", not (root / "mode" / "alpha").exists())
-    check("state restored from the snapshot", cfg.read_text() == CFG and rows(db) == ROWS)
+    check("state restored from the snapshot", cfg.read_text() == CFG and rows(db) == WAL_ROWS)
     check("a recreated state file comes back with its owner and mode",
           os.stat(cfg).st_uid == os.getuid() and os.stat(cfg).st_mode & 0o777 == 0o600, oct(os.stat(cfg).st_mode))
 

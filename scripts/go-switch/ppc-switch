@@ -24,6 +24,7 @@ import gzip
 import hashlib
 import json
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -49,7 +50,6 @@ ROLE_ORDER = ["webui", "shared-mihomo-reg", "shared-mihomo-gen", "vpngate-hub", 
               "urn-hub", "urn-speed", "windscribe", "urn-pool", "ipp"]
 PANIC = re.compile(r"panic: |fatal error: |FATAL |Traceback \(most recent call last\)")
 DETERMINISTIC = ("socks", "ws", "register", "webui", "http")
-BACKUP = "import sqlite3,sys;s=sqlite3.connect(sys.argv[1]);d=sqlite3.connect(sys.argv[2]);s.backup(d);d.close();s.close()"
 
 TAIL = "100.74.116.53"
 IPP, URN, WS = "/tmp/pools/ipp", "/tmp/pools/urn-pool", "/tmp/pools/windscribe-pool"
@@ -73,6 +73,7 @@ def _read(path):
 
 
 def default_roles():
+    sprite = pwd.getpwnam("sprite")
     foxy_tok = re.search(r"--ui-token (\S+)", _read("/usr/local/bin/ipp-svc.sh"))
     urn_tok = re.search(r"--ui-token (\S+)", _read("/usr/local/bin/urn-pool-svc.sh"))
     kill = {"KILL_RESP_GRACE": "15", "KILL_REQ_GRACE": "30"}
@@ -81,8 +82,10 @@ def default_roles():
         "webui": dict(
             py=r"python3 server\.py$", py_exe=PY, py_has="server.py",
             go=r"ppc webui --config",
-            cmd=["sudo", "-u", "sprite", "bash", "-c",
-                 f"cd {REPO} && exec {PPC} webui --config webui/config.json --root ."],
+            # setpriv, not the supervisor's sudo: sudo takes 2 to 30 s to start on this host.
+            cmd=["setpriv", f"--reuid={sprite.pw_uid}", f"--regid={sprite.pw_gid}", "--init-groups",
+                 "bash", "-c", f"cd {REPO} && exec {PPC} webui --config webui/config.json --root ."],
+            env={"HOME": "/home/sprite"},
             health="http://127.0.0.1:8787/pools.js", ports=[8787], grace=30, probe="webui"),
         "shared-mihomo-reg": dict(
             py=r"register\.py$", py_exe=PY, py_has="register.py",
@@ -94,7 +97,8 @@ def default_roles():
         "shared-mihomo-gen": dict(
             py=r"shared-mihomo-gen-svc\.sh$", py_exe=BASH, py_has="shared-mihomo-gen-svc.sh",
             cwd=f"{SM}/app", env=sm_env, loop=[PPC, "gen-provider"], every=300, drain=True,
-            probe="gen", marker=f"{SM}/app/providers/hub-nodes.yaml", first_round=300),
+            probe="gen", marker=f"{SM}/app/providers/hub-nodes.yaml", first_round=300,
+            need=[f"{SM}/app/ovpn-template.json"]),
         "vpngate-hub": dict(
             py=r"vpngate-hub-svc\.sh$", py_exe=BASH, py_has="vpngate-hub-svc.sh",
             env={"PUBLISH_MAX": "4000"},
@@ -328,13 +332,6 @@ def write_mode(name, mode, lease=0, trial=""):
     os.replace(tmp, mode_path(name))
 
 
-def owner_prefix(path):
-    st = os.stat(path)
-    if not st.st_uid or st.st_uid == os.geteuid():
-        return []
-    return ["setpriv", f"--reuid={st.st_uid}", f"--regid={st.st_gid}", "--init-groups"]
-
-
 def snapshot(name):
     """Copy the role's state while nothing runs. Returns the directory."""
     r = role(name)
@@ -345,16 +342,10 @@ def snapshot(name):
         if not os.path.exists(src):
             continue
         st, base = os.stat(src), os.path.basename(src)
-        out = os.path.join(dest, base)
-        if src.endswith(".sqlite"):
-            # Back up as the owner: sqlite touches -wal/-shm beside the db and the owner must keep them usable.
-            if os.geteuid() == 0:
-                os.chown(dest, st.st_uid, st.st_gid)
-            p = run(owner_prefix(src) + [sys.executable, "-c", BACKUP, src, out])
-            if p.returncode != 0:
-                raise SwitchError(f"snapshot {src}: {p.stderr.strip()}")
-        else:
-            shutil.copy2(src, out)
+        # A plain copy, db and journal together: sqlite's own backup opens the db, which stalls on a busy
+        # one and leaves -wal/-shm beside it. -shm is only an index of -wal, built again on first open.
+        for path in (src,) + tuple(src + s for s in ("-wal", "-journal") if os.path.exists(src + s)):
+            shutil.copy2(path, os.path.join(dest, os.path.basename(path)))
         meta[base] = {"src": src, "uid": st.st_uid, "gid": st.st_gid, "mode": st.st_mode & 0o7777}
     with open(os.path.join(dest, "sources.json"), "w") as fh:
         json.dump(meta, fh, indent=1)
@@ -368,12 +359,20 @@ def restore_snapshot(name):
     """Put the newest snapshot back, each file with its owner and mode. Raises if there is nothing to restore."""
     src_dir = os.path.join(SNAP, name, sorted(os.listdir(os.path.join(SNAP, name)))[-1])
     for base, m in json.load(open(os.path.join(src_dir, "sources.json"))).items():
-        for suffix in ("-wal", "-shm"):    # a restored db is whole; a stale wal beside it would corrupt it
-            with contextlib.suppress(FileNotFoundError):
-                os.remove(m["src"] + suffix)
-        shutil.copyfile(os.path.join(src_dir, base), m["src"])
-        os.chown(m["src"], m["uid"], m["gid"])
-        os.chmod(m["src"], m["mode"])
+        for suffix in ("", "-wal", "-journal"):
+            snap = os.path.join(src_dir, base + suffix)
+            if suffix and not os.path.exists(snap):
+                continue
+            live = m["src"] + suffix
+            shutil.copyfile(snap, live + ".restore")
+            os.chown(live + ".restore", m["uid"], m["gid"])
+            os.chmod(live + ".restore", m["mode"])
+            os.replace(live + ".restore", live)    # a new inode: whoever still holds the old files keeps them whole
+        for suffix in ("-wal", "-journal", "-shm"):
+            # A db restored without its journal is whole; a stale journal or wal index beside it would corrupt it.
+            if not os.path.exists(os.path.join(src_dir, base + suffix)):
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(m["src"] + suffix)
     return src_dir
 
 
@@ -440,11 +439,13 @@ def health_url(name):
 
 def wait_up(name, kind, grace):
     """Wait for a unit and its health URL. Returns (ok, why-not)."""
-    url, end = health_url(name), time.time() + 15
+    url = health_url(name)
+    appear = 60 if kind == "py" else 15    # the supervisor starts Python behind service scripts, some behind a slow sudo
+    end = time.time() + appear
     while time.time() < end and not unit_pids(name, kind):
         time.sleep(0.5)
     if not unit_pids(name, kind):
-        return False, f"no {kind} process 15s after start"
+        return False, f"no {kind} process {appear}s after start"
     end = time.time() + grace
     code = 0
     if url:
@@ -522,7 +523,10 @@ def switch_to_py(name, restore, do_pass, reason):
     write_mode(name, "")
     if do_pass:
         sup_pass()
-    ok, why = wait_up(name, "py", role(name).get("grace_py", role(name).get("grace", 30)))
+        ok, why = wait_up(name, "py", role(name).get("grace_py", role(name).get("grace", 30)))
+    else:
+        # The supervisor hook: its next pass starts Python, but only once this call returns.
+        ok, why = True, "left for the supervisor's next pass"
     event("to-py", role=name, ok=ok, why=why, restore=restore, reason=reason)
     return ok, why
 
@@ -564,6 +568,8 @@ def sample(name, unit, prev):
     if tree:
         rss = sum(int(x) for x in run(["ps", "-o", "rss=", "-p", ",".join(map(str, tree))]).stdout.split())
     ticks = sum(cpu_ticks(p) for p in tree)
+    if prev:
+        ticks = max(ticks, prev["ticks"])    # a process that left the tree takes its ticks along; that is not negative work
     url = health_url(name)
     s = {"t": round(time.time()), "alive": bool(mains), "pid": mains[0] if mains else None, "procs": len(tree),
          "rss_kb": rss, "health": http(url)[0] if url else None, "ticks": ticks}
@@ -667,6 +673,7 @@ def trial(args):
     def leave(n, result, reason):
         """Roll one role back. The lease renewer skips a role from the moment this marks it leaving."""
         st[n]["status"] = "leaving"
+        st[n]["end"] = time.time()
         good = to_py(n, reason=reason)[0]
         st[n]["status"] = result if good else "rollback-failed"
         say(f"to-py {n}: {st[n]['status']}")
@@ -783,7 +790,7 @@ def trial(args):
             f"{'health':>8} {'probe':>7} {'py probe':>8} {'restarts':>8}  why"]
     for n in names:
         S = st[n]
-        mins = (time.time() - S["since"]) / 60 if S["since"] else 0
+        mins = ((S.get("end") or time.time()) - S["since"]) / 60 if S["since"] else 0
         base = f"{S['probe_base'][0]}/{sum(S['probe_base'])}" if sum(S["probe_base"]) else "n/a"
         rows.append(f"{n:<19} {S['status']:<14} {mins:>6.1f} {mb(S['py_rss']):>9} {mb(S['go_rss']):>9} "
                     f"{mean(S['go_cpu']):>5.1f} {str(S['health_ok']) + '/' + str(S['samples']):>8} "
@@ -845,6 +852,8 @@ def cmd_precheck(args):
             check(f"{name}: {path}", os.path.exists(path))
         for path in r.get("state") or []:
             check(f"{name}: state {path}", os.path.exists(path))
+        for path in r.get("need") or []:
+            check(f"{name}: needs {path}", os.path.exists(path))
         url = health_url(name)
         if url:
             code = http(url)[0]
@@ -1006,7 +1015,7 @@ def cmd_to_py(args):
     ok = True
     for name in names:
         good, why = to_py(name, args.restore, do_pass=not args.no_pass, reason=args.reason)
-        print(f"{name}: {'on Python' if good else 'PROBLEM, ' + why}", flush=True)
+        print(f"{name}: {why if good else 'PROBLEM, ' + why}", flush=True)
         ok &= good
     return ok
 
