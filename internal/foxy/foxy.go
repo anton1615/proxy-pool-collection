@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -32,6 +33,8 @@ const (
 	readyTimeout      = 30 * time.Second
 	swapDrain         = 300 * time.Second
 	retireStop        = 10 * time.Second
+	serverListMaxAge  = 10 * time.Minute
+	accountRefresh    = 10 * time.Minute
 )
 
 // Options mirror the wrapper's flags; additions are new flags only (KTD5).
@@ -54,6 +57,8 @@ type Options struct {
 	RotateFrac   float64
 	// Probe is injected by tests; production uses the FxA/Guardian client.
 	Probe func(string) (ProbeResult, error)
+	// FetchServers is injected by tests; production reads Remote Settings.
+	FetchServers func(context.Context) (map[string]foxyclient.ServerListEntry, error)
 }
 
 // ProbeResult is one quota probe outcome.
@@ -103,6 +108,10 @@ type Pool struct {
 	retiring []*supervise.Proc
 
 	healAt map[string]time.Time
+
+	serversMu sync.Mutex
+	serversAt time.Time
+	servers   map[string]foxyclient.ServerListEntry
 
 	srv    *http.Server
 	closed chan struct{}
@@ -181,6 +190,7 @@ func (p *Pool) Run(ctx context.Context) error {
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	p.refreshAccounts()
 	go p.restoreAll()
 	go p.loops(ctx)
 	go func() {
@@ -202,10 +212,12 @@ func (p *Pool) loops(ctx context.Context) {
 	flush := time.NewTicker(5 * time.Second)
 	slow := time.NewTicker(time.Minute)
 	probe := time.NewTicker(p.opt.ProbeEvery)
+	refresh := time.NewTicker(accountRefresh)
 	defer rec.Stop()
 	defer flush.Stop()
 	defer slow.Stop()
 	defer probe.Stop()
+	defer refresh.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -219,6 +231,8 @@ func (p *Pool) loops(ctx context.Context) {
 		case <-slow.C:
 			p.rotationCheck()
 			p.healCheck()
+		case <-refresh.C:
+			p.refreshAccounts()
 		case <-probe.C:
 			go p.probeAll()
 		}
@@ -551,6 +565,129 @@ func (p *Pool) accounts() []Account {
 	return out
 }
 
+// refreshAccounts picks up tokens that appeared in the pool file since the
+// last scan, with email, uid and quota from the auth-dir record.
+func (p *Pool) refreshAccounts() int {
+	known := map[string]bool{}
+	for _, a := range p.accounts() {
+		known[a.Token] = true
+	}
+	metadata := p.readMetadata()
+	added := 0
+	for _, token := range p.readPool() {
+		if known[token] {
+			continue
+		}
+		rec := metadata[token]
+		quota, _ := rec["quota"].(map[string]any)
+		err := p.db.Do(func(conn *sql.DB) error {
+			_, err := conn.Exec(`INSERT INTO accounts(token,email,uid,quota_max,quota_left,quota_reset,state,assigned_to)
+				VALUES(?,?,?,?,?,?,?,?)
+				ON CONFLICT(token) DO UPDATE SET email=excluded.email, uid=excluded.uid`,
+				token, metaStr(rec, "email"), metaStr(rec, "uid"), metaNum(quota, "x-quota-limit"),
+				metaNum(quota, "x-quota-remaining"), metaStr(quota, "x-quota-reset"), "free", "")
+			return err
+		})
+		if err == nil {
+			added++
+		}
+	}
+	if added > 0 {
+		log.Printf("pool grew: %d new account(s), %d total", added, len(known)+added)
+	}
+	return added
+}
+
+// readPool lists the tokens in the pool file, one per line, comments aside.
+func (p *Pool) readPool() []string {
+	data, err := os.ReadFile(p.opt.Pool)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// readMetadata maps session token to its auth-dir JSON record.
+func (p *Pool) readMetadata() map[string]map[string]any {
+	out := map[string]map[string]any{}
+	names, err := os.ReadDir(p.opt.AuthDir)
+	if err != nil {
+		return out
+	}
+	for _, name := range names {
+		if !strings.HasSuffix(name.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(p.opt.AuthDir, name.Name()))
+		var rec map[string]any
+		if err != nil || json.Unmarshal(data, &rec) != nil {
+			continue
+		}
+		if token, _ := rec["session_token"].(string); strings.TrimSpace(token) != "" {
+			out[strings.TrimSpace(token)] = rec
+		}
+	}
+	return out
+}
+
+func metaStr(m map[string]any, key string) string {
+	s, _ := m[key].(string)
+	return s
+}
+
+// metaNum reads an int field from a JSON number or digit string; anything
+// else counts as zero, like int(x or 0) on the values the registrar writes.
+func metaNum(m map[string]any, key string) int64 {
+	switch v := m[key].(type) {
+	case float64:
+		return int64(v)
+	case string:
+		n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		return n
+	}
+	return 0
+}
+
+// serverList is the Remote Settings country list, cached like the wrapper
+// caches it; a failed refresh keeps serving the previous list.
+func (p *Pool) serverList(ctx context.Context) (map[string]foxyclient.ServerListEntry, error) {
+	p.serversMu.Lock()
+	defer p.serversMu.Unlock()
+	if p.servers != nil && time.Since(p.serversAt) < serverListMaxAge {
+		return p.servers, nil
+	}
+	fetch := p.opt.FetchServers
+	if fetch == nil {
+		fetch = foxyclient.FetchServerList
+	}
+	list, err := fetch(ctx)
+	if err != nil {
+		if p.servers != nil {
+			return p.servers, nil
+		}
+		return nil, err
+	}
+	p.servers, p.serversAt = list, time.Now()
+	return list, nil
+}
+
+// countryNames is code -> name of the cached server list.
+func (p *Pool) countryNames() map[string]string {
+	p.serversMu.Lock()
+	defer p.serversMu.Unlock()
+	names := make(map[string]string, len(p.servers))
+	for code, entry := range p.servers {
+		names[code] = entry.Name
+	}
+	return names
+}
+
 func (p *Pool) allocateLocked(uid string, count int) []string {
 	var free []Account
 	for _, a := range p.accounts() {
@@ -759,10 +896,8 @@ func (p *Pool) uiState() map[string]any {
 		item["seconds_until_expiry"] = st["seconds_until_expiry"]
 		list = append(list, item)
 	}
-	// shortcut: Remote Settings country list is not fetched yet; the UI falls
-	// back to "auto" exactly as the Python UI does on fetch failure.
 	return map[string]any{"host": p.opt.BindHost, "instances": list,
-		"countries": map[string]string{}, "accounts": map[string]int{
+		"countries": p.countryNames(), "accounts": map[string]int{
 			"free": counts["free"], "assigned": counts["assigned"],
 			"dead": counts["dead"], "quarantined": counts["quarantined"]}}
 }
@@ -800,6 +935,9 @@ func (p *Pool) route(w http.ResponseWriter, r *http.Request) {
 		}
 		p.html(w, uiHTML)
 	case "/ui-state":
+		// Refresh the country list as the wrapper's ui_state does; a failed
+		// fetch leaves the previous list in place.
+		_, _ = p.serverList(r.Context())
 		p.sendJSON(w, 200, p.uiState())
 	case "/register":
 		uid := q.Get("uid")
@@ -824,7 +962,12 @@ func (p *Pool) route(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/yaml")
 		w.Write([]byte(p.subscription(q.Get("uid"))))
 	case "/list-servers":
-		p.sendJSON(w, 200, map[string]any{})
+		list, err := p.serverList(r.Context())
+		if err != nil {
+			p.text(w, 500, fmt.Sprintf("%v\n", err))
+			return
+		}
+		p.sendJSON(w, 200, list)
 	case "/status":
 		p.sendJSON(w, 200, p.status())
 	case "/country":

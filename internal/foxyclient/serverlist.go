@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const remoteSettingsURL = "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/vpn-serverlist/records"
@@ -98,6 +99,46 @@ func (cp *controlPlane) fetchServerList(ctx context.Context) ([]country, error) 
 		if c.Code != "" && len(c.Cities) > 0 {
 			out = append(out, c)
 		}
+	}
+	return out, nil
+}
+
+// ServerListServer is one server of the Remote Settings VPN list, as the
+// pool's /list-servers route reports it.
+type ServerListServer struct {
+	Host        string `json:"host"`
+	Port        int    `json:"port"`
+	City        string `json:"city"`
+	Quarantined bool   `json:"quarantined"`
+}
+
+// ServerListEntry is one country of the Remote Settings VPN list.
+type ServerListEntry struct {
+	Name    string             `json:"name"`
+	Servers []ServerListServer `json:"servers"`
+}
+
+// FetchServerList returns the Remote Settings VPN server list keyed by
+// country code.
+func FetchServerList(ctx context.Context) (map[string]ServerListEntry, error) {
+	cp, err := newControlPlane(Config{APITimeout: 30 * time.Second})
+	if err != nil {
+		return nil, err
+	}
+	countries, err := cp.fetchServerList(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]ServerListEntry, len(countries))
+	for _, c := range countries {
+		entry := ServerListEntry{Name: c.Name, Servers: []ServerListServer{}}
+		for _, cy := range c.Cities {
+			for _, s := range cy.Servers {
+				entry.Servers = append(entry.Servers, ServerListServer{
+					Host: s.Hostname, Port: s.Port, City: cy.Code, Quarantined: s.Quarantined})
+			}
+		}
+		out[c.Code] = entry
 	}
 	return out, nil
 }

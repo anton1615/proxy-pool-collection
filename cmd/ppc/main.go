@@ -119,7 +119,7 @@ func main() {
 func runFoxy(args []string) {
 	fs := flag.NewFlagSet("foxy", flag.ExitOnError)
 	var opt foxy.Options
-	fs.StringVar(&opt.Pool, "pool", "", "alias for --auth-dir")
+	fs.StringVar(&opt.Pool, "pool", "pool.txt", "token pool file, one session token per line")
 	fs.StringVar(&opt.PoolDir, "pool-dir", "", "state directory")
 	fs.StringVar(&opt.DB, "db", "", "sqlite database path")
 	fs.StringVar(&opt.FoxyBin, "foxyvpn", "", "foxyvpn client binary")
@@ -132,9 +132,6 @@ func runFoxy(args []string) {
 	fs.IntVar(&opt.InternalBase, "internal-port-base", 30000, "first backend port")
 	fs.StringVar(&opt.AuthDir, "auth-dir", "", "FxA credentials directory")
 	fs.Parse(args)
-	if opt.AuthDir == "" {
-		opt.AuthDir = opt.Pool
-	}
 	if opt.BindHost == "" {
 		opt.BindHost = foxy.DetectBindHost()
 		if opt.BindHost == "" {
@@ -163,8 +160,12 @@ func runRegister(args []string) {
 	port := fs.Int("port", envInt("SHARED_MIHOMO_REG_PORT", 8095), "API port")
 	base := fs.Int("port-base", envInt("SHARED_MIHOMO_PORT_BASE", 7911), "first proxy port")
 	end := fs.Int("port-end", envInt("SHARED_MIHOMO_PORT_END", 7951), "proxy port end (exclusive)")
+	host := fs.String("advertise", envOr("SHARED_MIHOMO_ADVERTISE", ""), "host named in each answer's proxy URL (default: the controller host)")
+	cooldown := fs.String("cooldown", envOr("SHARED_MIHOMO_COOLDOWN_STATE", ""), "cooldown state file (default: cooldown.json next to --state)")
+	alive := fs.String("alive-nodes", envOr("SHARED_MIHOMO_ALIVE_NODES", ""), "alive node list")
 	fs.Parse(args)
-	opt := register.Options{State: *state, API: *api, Bind: *bind, Port: *port,
+	opt := register.Options{State: *state, Cooldown: *cooldown, AliveNodes: *alive,
+		API: *api, APIHost: *host, Bind: *bind, Port: *port,
 		ReqGrace: envFloat("KILL_REQ_GRACE", 30), RespGrace: envFloat("KILL_RESP_GRACE", 15)}
 	for p := *base; p < *end; p++ {
 		opt.Ports = append(opt.Ports, p)

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -79,7 +80,8 @@ func New(opt Options) *Server {
 		opt.APIHost = strings.SplitN(strings.TrimPrefix(opt.API, "http://"), ":", 2)[0]
 	}
 	if opt.Cooldown == "" {
-		opt.Cooldown = strings.Replace(opt.State, ".json", ".cooldown.json", 1)
+		// Same file as the live API's default, so both read one cooldown state.
+		opt.Cooldown = filepath.Join(filepath.Dir(opt.State), "cooldown.json")
 	}
 	if opt.AliveNodes == "" {
 		opt.AliveNodes = "/var/lib/vpngate-hub/publish/alive-nodes.json"

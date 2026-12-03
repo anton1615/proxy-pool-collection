@@ -2,8 +2,10 @@ package foxy
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anton1615/proxy-pool-collection/internal/foxyclient"
 	"github.com/anton1615/proxy-pool-collection/internal/store"
 )
 
@@ -351,5 +354,114 @@ func TestCloseStopsDrainingBackend(t *testing.T) {
 	case <-old.Done():
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close left the draining backend running")
+	}
+}
+
+func TestRefreshAccountsIngestsNewTokens(t *testing.T) {
+	p := newTestPool(t)
+	p.opt.Pool = filepath.Join(p.opt.PoolDir, "pool.txt")
+	p.opt.AuthDir = filepath.Join(p.opt.PoolDir, "auth")
+	if err := os.MkdirAll(p.opt.AuthDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"a.json": `{"session_token":"t-new","email":"a@x","uid":"u1","quota":{"x-quota-limit":"5000000000","x-quota-remaining":4500000000,"x-quota-reset":"2026-12-10T00:00:00Z"}}`,
+		"b.json": `{"email":"no token"}`,
+		"c.json": `not json`,
+		"d.txt":  `{"session_token":"t-txt"}`,
+	} {
+		if err := os.WriteFile(filepath.Join(p.opt.AuthDir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(p.opt.Pool, []byte("t-new\n\n# comment\nt-known\nt-nometa\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = p.db.Do(func(conn *sql.DB) error {
+		_, err := conn.Exec("INSERT INTO accounts(token,state) VALUES('t-known','assigned')")
+		return err
+	})
+	if n := p.refreshAccounts(); n != 2 {
+		t.Fatalf("first refresh added %d, want 2", n)
+	}
+	if n := p.refreshAccounts(); n != 0 {
+		t.Fatalf("second refresh added %d, want 0", n)
+	}
+	byToken := map[string]Account{}
+	for _, a := range p.accounts() {
+		byToken[a.Token] = a
+	}
+	got := byToken["t-new"]
+	if got.Email != "a@x" || got.UID != "u1" || got.QuotaMax != 5000000000 ||
+		got.QuotaLeft != 4500000000 || got.QuotaReset != "2026-12-10T00:00:00Z" || got.State != "free" {
+		t.Fatalf("ingested account = %+v", got)
+	}
+	if byToken["t-nometa"].State != "free" || byToken["t-nometa"].QuotaMax != 0 {
+		t.Fatalf("account without metadata = %+v", byToken["t-nometa"])
+	}
+	if byToken["t-known"].State != "assigned" {
+		t.Fatalf("known account rewritten: %+v", byToken["t-known"])
+	}
+	if _, ok := byToken["t-txt"]; ok {
+		t.Fatal("a non-JSON file was ingested")
+	}
+}
+
+func TestListServersServesCachedCountryList(t *testing.T) {
+	p := newTestPool(t)
+	calls := 0
+	p.opt.FetchServers = func(context.Context) (map[string]foxyclient.ServerListEntry, error) {
+		calls++
+		return map[string]foxyclient.ServerListEntry{
+			"NL": {Name: "Netherlands", Servers: []foxyclient.ServerListServer{
+				{Host: "nl-1.example", Port: 443, City: "AMS", Quarantined: true}}},
+			"JP": {Name: "Japan", Servers: []foxyclient.ServerListServer{}},
+		}, nil
+	}
+	type country struct {
+		Name    string
+		Servers []map[string]any
+	}
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		p.route(rec, httptest.NewRequest("GET", "/list-servers", nil))
+		got := map[string]country{}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != 200 {
+			t.Fatalf("code=%d err=%v body=%s", rec.Code, err, rec.Body.String())
+		}
+		nl := got["NL"]
+		if nl.Name != "Netherlands" || len(nl.Servers) != 1 {
+			t.Fatalf("NL = %+v", nl)
+		}
+		if s := nl.Servers[0]; s["host"] != "nl-1.example" || s["port"] != float64(443) ||
+			s["city"] != "AMS" || s["quarantined"] != true {
+			t.Fatalf("NL server = %v", s)
+		}
+		if got["JP"].Servers == nil {
+			t.Fatalf("a country without servers must list []: %s", rec.Body.String())
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("fetched %d times, want 1 (cached)", calls)
+	}
+	rec := httptest.NewRecorder()
+	p.route(rec, httptest.NewRequest("GET", "/ui-state", nil))
+	var state struct {
+		Countries map[string]string `json:"countries"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &state); err != nil || state.Countries["NL"] != "Netherlands" {
+		t.Fatalf("ui-state countries = %v err=%v", state.Countries, err)
+	}
+}
+
+func TestListServersFailsWithoutCache(t *testing.T) {
+	p := newTestPool(t)
+	p.opt.FetchServers = func(context.Context) (map[string]foxyclient.ServerListEntry, error) {
+		return nil, errors.New("server list: boom")
+	}
+	rec := httptest.NewRecorder()
+	p.route(rec, httptest.NewRequest("GET", "/list-servers", nil))
+	if rec.Code != 500 || !contains(rec.Body.String(), "server list: boom") {
+		t.Fatalf("code=%d body=%q", rec.Code, rec.Body.String())
 	}
 }

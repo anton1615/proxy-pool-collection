@@ -105,6 +105,26 @@ func TestRegisterRotateDelete(t *testing.T) {
 	}
 }
 
+// The live API keeps cooldowns in cooldown.json next to the state file and
+// names the advertised host in every proxy URL: consumers on other hosts dial
+// that address, not the controller's.
+func TestCooldownFileAndAdvertisedHost(t *testing.T) {
+	s, state := newTestServer(t)
+	want := filepath.Join(filepath.Dir(state), "cooldown.json")
+	if s.opt.Cooldown != want {
+		t.Fatalf("cooldown file = %q, want %q", s.opt.Cooldown, want)
+	}
+	ctrl := &stubCtrl{alive: []string{"VG-JP-1.2.3.4"}}
+	srv := httptest.NewServer(ctrl.handler())
+	defer srv.Close()
+	s2 := New(Options{State: filepath.Join(t.TempDir(), "register.json"), API: srv.URL,
+		APIHost: "100.64.0.1", Ports: []int{7911}, Bind: "127.0.0.1"})
+	_, body := call(s2, "/register?uid=a")
+	if body["proxy"] != "http://100.64.0.1:7911" {
+		t.Fatalf("proxy = %v", body["proxy"])
+	}
+}
+
 func TestUIDRequiredAndExhaustion(t *testing.T) {
 	s, _ := newTestServer(t)
 	if code, _ := call(s, "/register"); code != 400 {
