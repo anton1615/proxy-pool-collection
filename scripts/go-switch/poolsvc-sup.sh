@@ -29,6 +29,10 @@ pass() {
   ip rule show | grep -q "to 100.64.0.0/10 lookup 52" || ip rule add to 100.64.0.0/10 lookup 52 priority 3999
   ip rule show | grep -q "uidrange 65534-65534 lookup main" || ip rule add uidrange 65534-65534 lookup main priority 4000
   /usr/local/bin/urn-hosts-refresh.sh 2>/dev/null
+  # tailscale's MagicDNS alone answered nothing for FxA one afternoon; the fallback keeps foxyvpn alive.
+  if [ -w /etc/resolv.conf ] && ! grep -q '^nameserver 1.1.1.1' /etc/resolv.conf; then
+    echo 'nameserver 1.1.1.1' >> /etc/resolv.conf
+  fi
   ensure cf-tunnel 'api\.cloudflare\.com:443' /usr/local/bin/cf-tunnel-svc.sh
   ensure shared-mihomo '^/home/sprite/services/shared-mihomo/mihomo' /usr/local/bin/shared-mihomo-svc.sh
   ensure shared-mihomo-gen 'shared-mihomo-gen-svc\.sh$' /usr/local/bin/shared-mihomo-gen-svc.sh
