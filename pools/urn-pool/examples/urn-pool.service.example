@@ -4,7 +4,7 @@ After=network-online.target
 
 [Service]
 # URNPROXY=/path/to/urnproxy   # if the binary is not at the built-in default
-ExecStart=/usr/bin/python3 %h/urn-pool/urnpool.py
+ExecStart=/usr/local/bin/ppc urn --dir %h/urn-pool
 Restart=always
 RestartSec=15
 

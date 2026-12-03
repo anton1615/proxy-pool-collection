@@ -6,7 +6,8 @@ After=network-online.target vpngate-hub.service
 Type=simple
 User=proxy
 EnvironmentFile=/etc/vpngate-hub/speed.env
-ExecStart=/usr/bin/python3 -u /opt/vpngate-speed/vpngate-speed.py
+# Build once: CGO_ENABLED=0 go build -trimpath -o /usr/local/bin/ppc ./cmd/ppc
+ExecStart=/usr/local/bin/ppc vpngate-speed
 Restart=on-failure
 RestartSec=5
 

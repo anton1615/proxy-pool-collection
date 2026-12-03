@@ -3,7 +3,7 @@
 **Five self-hosted proxy pools, one URL.** `proxy-pool-collection` wraps
 five existing, separate services — [foxyvpn-pool][foxy], [urn-pool][urn],
 [windscribe-pool][windscribe], a first-party shared-mihomo VPNGate pool, and a
-Rayobyte quota pool — behind a single stdlib **reverse proxy** and one web
+Rayobyte quota pool — behind one Go **reverse proxy** and one web
 page: a left sidebar switches pools with no page reload, and each pool keeps
 its own dashboard (unchanged UI) inside the same tab.
 
@@ -32,7 +32,7 @@ extended with a first-party reverse proxy and a first-party VPNGate dashboard.
   Rayobyte behind a single URL with a left sidebar; each tab is its own
   dashboard, byte-identical upstream where a `UI_HTML` exists
 - 🔁 **VPNGate is a first-party pool, not scraped wrappers** — mihomo
-  `mixed` listeners, `register.py` (`/register` `/rotate` `/node` `/status`),
+  `mixed` listeners, `ppc register` (`/register` `/rotate` `/node` `/status`),
   a provider generator filtering the official VPNGate node lists, an official-only
   hub and a public-source speed daemon
 - 🎛 **The VPNGate tab matches the others** — card-per-client, port +
@@ -44,10 +44,11 @@ extended with a first-party reverse proxy and a first-party VPNGate dashboard.
 - 🧾 **No credentials in the repo** — every live value lives in `*.example`
   files and a gitignored runtime set; the brand claim is *service architecture
   only*
-- ⚡ **Two ways to run** — `python3 webui/server.py` for the bare-metal
-  deployment (no database, no extra deps), or `docker compose up` for a
-  one-command demo; the Compose stack adds no runtime dependency to the
-  bare-metal path
+- ⚡ **One static binary** — `ppc` runs the shell and every pool role
+  (`foxy`, `urn`, `ws`, `register`, `gen-provider`, `vpngate-hub`,
+  `vpngate-speed`, `webui`); no Python runtime is needed for the pool roles
+- 🐳 **One-command demo** — `docker compose up` runs the same static binary
+  against a mock upstream
 
 ## 🤔 Why wrap pools this way?
 
@@ -71,20 +72,20 @@ and a reproducible, credential-free repository describing them all.
 
 ```mermaid
 flowchart LR
-  B[Browser · one URL] --> S[webui/server.py · stdlib reverse proxy]
+  B[Browser · one URL] --> S[ppc webui · Go reverse proxy]
   S -->|/p/foxy/*| F[foxyvpn-pool · byte relay · :8080]
   S -->|/p/urn/*| U[urn-pool · seedphrase pool · :8090]
   S -->|/p/ws/*| W[windscribe-pool · OpenVPN tunnels · :8094]
   S -->|/p/vg/* static| V[VPNGate ui.html · cards + Rotate]
-  V -->|/p/vg/api/*| R[register.py :8095]
+  V -->|/p/vg/api/*| R[ppc register :8095]
   S -->|/p/ray/* static| Y[Rayobyte ui.html · read-only cards]
-  Y -->|/p/ray/api/*| RP[raypool_svc.py :8096]
+  Y -->|/p/ray/api/*| RP[external raypool API :8096]
   R --> C[mihomo external-controller :7910]
-  H[vpngate-hub · official sources] --> J[(publish/hub-nodes.json)]
-  J --> G[gen-provider.py · clean filter]
+  H[ppc vpngate-hub · official sources] --> J[(publish/hub-nodes.json)]
+  J --> G[ppc gen-provider · clean filter]
   G --> P[providers/hub-nodes.yaml]
   P --> C
-  D[vpngate-speed.py · public sources] --> J
+  D[ppc vpngate-speed · public sources] --> J
 ```
 
 Two layers, both self-contained:
@@ -106,28 +107,35 @@ Two layers, both self-contained:
 | 🌐 VPNGate | `shared-mihomo/` (first-party) | `shared-mihomo/webui/ui.html` |
 | 🛰️ Rayobyte | host `ray-pool` (external API) | `webui/ray.html` (first-party, read-only) |
 
-Three upstream pools are vendored **byte-identical** as git subtrees pinned to
-SHAs pinned in each subtree. The rewind point for every
+The upstream pools stay vendored **byte-identical** as git subtrees pinned to
+SHAs; their Python code is the reference, and the running implementation is the
+Go roles in `internal/`. The rewind point for every
 upstream update is one subtree; the byte-identical diff is the safety net.
 
-The VPNGate/shared-mihomo half is first-party: HTTP API (`register.py`), mihomo
-config + provider generator, official-only hub (`vpngate-hub.py`), public-source
-speed daemon (`vpngate-speed.py`), and the Rotate dashboard.
+The VPNGate/shared-mihomo half is first-party: HTTP API (`ppc register`),
+mihomo config + provider generator, official-only hub (`ppc vpngate-hub`),
+public-source speed daemon (`ppc vpngate-speed`), and the Rotate dashboard.
 
 ## 🚀 Install
 
 ### Bare metal
 
-Needs Python 3.11+; no other dependencies.
+Needs Go 1.24+ to build; the result is one static binary.
 
 ```bash
 git clone https://github.com/anton1615/proxy-pool-collection.git
 cd proxy-pool-collection
+CGO_ENABLED=0 go build -trimpath -o dist/ppc ./cmd/ppc
 cp webui/config.example.json webui/config.json
 # edit webui/config.json: each pool's upstream base URL + tab path + listen/port
-python3 -m unittest discover -s tests -v
-python3 webui/server.py
+go test ./...
+./dist/ppc webui
 ```
+
+Each pool role is the same binary: `ppc foxy`, `ppc urn`, `ppc ws`,
+`ppc urn-hub`, `ppc urn-speed`, `ppc vpngate-hub`, `ppc vpngate-speed`,
+`ppc register`, and `ppc gen-provider`. The shipped unit examples use
+`/usr/local/bin/ppc`.
 
 Open the printed URL (default `http://127.0.0.1:8787/`). The shell always
 works: a tab whose upstream is down shows a clean error panel; the other tabs
@@ -137,20 +145,21 @@ proxy and its trust boundary is the network it binds.
 
 ### One-command demo (Docker Compose)
 
-Needs Docker Engine with the Compose plugin. No build step, no config copy:
+Needs Docker Engine with the Compose plugin and one local build step:
 
 ```bash
 git clone https://github.com/anton1615/proxy-pool-collection.git
 cd proxy-pool-collection
+CGO_ENABLED=0 go build -trimpath -o dist/ppc ./cmd/ppc
 docker compose up
 ```
 
 Open `http://127.0.0.1:8787/`. All five tabs render with mock data — a single
 stdlib service stands in for every upstream, so no real pool accounts, VPN
 tunnels, or mihomo are involved. `docker compose down` stops the demo. The
-stack runs the same `webui/server.py` unchanged from the official
-`python:3.11-slim` image, mounting `docker/config.example.json` via
-`PPC_CONFIG`; edit that file (or repoint `PPC_CONFIG`) to wire real pools.
+stack bind-mounts this checkout read-only into `debian:bookworm-slim` and runs
+`./dist/ppc webui` with `docker/config.example.json` via `PPC_CONFIG`; edit that
+file (or repoint `PPC_CONFIG`) to wire real pools.
 
 This path is **demo/dev only**. The port is published on `127.0.0.1` because
 the shell is unauthenticated; see Security & trust model below.
@@ -186,7 +195,7 @@ The screenshot at the top of this file is a live Windscribe tab.
 
 ## ⚙️ HTTP API (the 4th pool's external contract)
 
-`register.py` (stdlib) listens on port `8095` by default and manages the mapping
+`ppc register` listens on port `8095` by default and manages the mapping
 `uid → local port → provider node`:
 
 ```bash
@@ -217,13 +226,12 @@ See `shared-mihomo/api/register.service.example` for the systemd unit.
   header set is forwarded, `Host` is replaced with the upstream host, upstream
   3xx is never followed server-side, and same-origin `Location` is rewritten
   back under `/p/<pool>/`.
-- The VPNGate hub consumes only official public VPNGate sources — the official
-  CSV endpoint and the official client data-file endpoint. No third-party
-  credential extracted from a decompiled binary, no GP pipeline, no Cloudflare
-  KV push, no keyed/scraped risk scoring.
+- The VPNGate hub consumes the official CSV/client endpoints plus the live
+  pipeline's configured inbox and giamping sources; the Cloudflare KV publish is
+  optional and reads its token from `cf.env`. No credential is embedded.
 - Credentials (CA/cert/key, foxyvpn tokens, urn seedphrases, windscribe accounts)
-  are **never** committed; `scripts/sanitize_scan.py` enforces this for
-  first-party files.
+  are **never** committed; `ppc sanitize .` enforces this for first-party files,
+  with documented contract-name exceptions for the Go roles.
 - Vendored upstream subtrees are byte-identical to their pinned commits.
 
 ## 🧩 Layout
@@ -232,13 +240,14 @@ See `shared-mihomo/api/register.service.example` for the systemd unit.
 .
 ├── README.md
 ├── docker-compose.yml          # one-command demo stack
-├── docker/                     # demo-only config + single mock upstream
-│   ├── config.example.json     # all five pools -> one mock on :8080
-│   └── mock_upstream.py        # stdlib HTTP mock
-├── webui/                      # the unified shell
-│   ├── server.py               # stdlib reverse proxy (SSRF-safe)
+├── cmd/ppc/                    # multi-call static binary
+├── internal/                   # Go roles: foxy, urn, urnhub, urnspeed,
+│                               #   ws, register, genprovider, vghub, vgspeed,
+│                               #   webui, front, store, supervise, sanitize
+├── docker/                     # demo-only config
+│   └── config.example.json     # all five pools -> one mock on :8080
+├── webui/                      # the unified shell assets
 │   ├── index.html              # left-sidebar tab shell
-│   ├── windscribe_host.py      # serves the Windscribe host snapshot
 │   └── config.example.json
 ├── pools/
 │   ├── foxyvpn-pool/           # subtree · pinned · upstream untouched
@@ -247,28 +256,26 @@ See `shared-mihomo/api/register.service.example` for the systemd unit.
 ├── (local only, not tracked)
 │   └── windscribe-host-webui/  # deployed Windscribe UI snapshot
 ├── shared-mihomo/             # first-party, sanitized
-│   ├── api/register.py        # uid→port→node, rotate, delete
-│   ├── mihomo/                # config.yaml.example, gen-provider.py, units
-│   ├── hub/                   # vpngate-hub.py · official sources only
-│   ├── speed/                 # vpngate-speed.py · public sources only
+│   ├── api/                   # ppc register · uid→port→node, rotate, delete
+│   ├── mihomo/                # config.yaml.example, ppc gen-provider, units
+│   ├── hub/                   # ppc vpngate-hub · official sources
+│   ├── speed/                 # ppc vpngate-speed · public sources
 │   └── webui/                 # VPNGate Rotate dashboard (ui.html)
 ├── docs/
 │   └── images/dashboard-windscribe.png   # masked
-├── scripts/sanitize_scan.py
-└── tests/
+└── scripts/measure.sh
 ```
 
 ## 🧪 Tests
 
 ```bash
-python3 -m unittest discover -s tests -v
+go test ./...
+go test -race ./internal/foxyclient ./internal/ws ./internal/front
+./dist/ppc sanitize .
 ```
 
-Playwright browser smoke (desktop + mobile, five tabs, zero JS errors):
-
-```bash
-python3 -m unittest tests.test_integration_smoke -v
-```
+UI source checks and the Compose smoke live in `scripts/check-ui.sh` and
+`docker-compose.yml`; both run against the same static binary.
 
 Skill note: the screenshot at the top of this file was verified by two
 full-resolution OCR sweeps against every sensitive regex; the masked artifact is

@@ -6,7 +6,7 @@ After=network-online.target
 Type=oneshot
 User=proxy
 EnvironmentFile=/etc/vpngate-hub/config.env
-ExecStart=/usr/bin/python3 -u /opt/vpngate-hub/vpngate-hub.py --once
+ExecStart=/usr/local/bin/ppc vpngate-hub --once
 
 [Install]
 WantedBy=multi-user.target

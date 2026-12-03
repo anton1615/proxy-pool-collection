@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 # hostname clients use in socks5://... URLs and /sub output (e.g. the tailnet name)
 Environment=PUBLIC_HOST=pool-host.example.ts.net
-ExecStart=/usr/bin/python3 -u /opt/windscribe-pool/wspool.py
+ExecStart=/usr/local/bin/ppc ws --base /opt/windscribe-pool
 Restart=always
 RestartSec=5
 KillMode=mixed

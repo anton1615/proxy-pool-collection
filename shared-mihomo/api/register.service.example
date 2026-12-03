@@ -6,7 +6,7 @@ After=network-online.target
 Type=simple
 User=proxy
 EnvironmentFile=/etc/shared-mihomo/config.env
-ExecStart=/usr/bin/python3 -u /opt/shared-mihomo/api/register.py
+ExecStart=/usr/local/bin/ppc register
 Restart=on-failure
 RestartSec=3
 
