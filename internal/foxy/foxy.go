@@ -301,7 +301,11 @@ func (p *Pool) register(uid, country, proxy string) (*Instance, error) {
 	}
 	if stored := p.storedInstance(uid); stored != nil {
 		p.inst[uid] = stored
-		p.bindLocked(stored)
+		if p.bindLocked(stored); stored.front == nil {
+			// Kept, degraded, unlike a failed first register: the client
+			// keeps its port and its next register retries the bind.
+			return nil, fmt.Errorf("public port %d unavailable", stored.PublicPort)
+		}
 		return stored, nil
 	}
 	in := &Instance{UID: uid, CreatedAt: now(),

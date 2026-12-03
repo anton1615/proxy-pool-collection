@@ -147,6 +147,38 @@ func TestRegisterFailsWhenFrontPortTaken(t *testing.T) {
 	}
 }
 
+// The stored path (an instance that outlived a restart) must not hand out
+// its port either, but keeps the instance: the next register retries the
+// bind once the port is free.
+func TestRegisterStoredFailsWhileFrontPortTaken(t *testing.T) {
+	p := newTestPool(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+	p.mu.Lock()
+	stored := &Instance{UID: "u1", CreatedAt: 1, PublicPort: port,
+		InternalPort: p.nextPortLocked("internal_port", 30000)}
+	err = p.putStored(stored)
+	p.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("public port %d unavailable", port)
+	if _, err := p.register("u1", "", ""); err == nil || !contains(err.Error(), want) {
+		t.Fatalf("register with the port taken: err=%v", err)
+	}
+	if p.storedInstance("u1") == nil {
+		t.Fatal("stored instance deleted by a failed bind")
+	}
+	ln.Close()
+	if in, err := p.register("u1", "", ""); err != nil || in.PublicPort != port {
+		t.Fatalf("register after the port freed: in=%+v err=%v", in, err)
+	}
+}
+
 func TestTokenGuardRedirect(t *testing.T) {
 	p := newTestPool(t)
 	p.opt.UIToken = "secret"
