@@ -288,13 +288,11 @@ func runUrnHub(args []string) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	st, err := urnhub.Round(ctx, cfg)
+	_, err := urnhub.Round(ctx, cfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "urn-hub:", err)
 		os.Exit(1)
 	}
-	fmt.Printf("round done: fetched %d, db %d, online %d, open %d, wall %ds\n",
-		st.Fetched, st.Total, st.Online, st.Open, st.Wall)
 }
 
 func runUrnSpeed(args []string) {

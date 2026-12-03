@@ -118,9 +118,9 @@ func TestCooldownFileAndAdvertisedHost(t *testing.T) {
 	srv := httptest.NewServer(ctrl.handler())
 	defer srv.Close()
 	s2 := New(Options{State: filepath.Join(t.TempDir(), "register.json"), API: srv.URL,
-		APIHost: "100.64.0.1", Ports: []int{7911}, Bind: "127.0.0.1"})
+		APIHost: "192.0.2.10", Ports: []int{7911}, Bind: "127.0.0.1"})
 	_, body := call(s2, "/register?uid=a")
-	if body["proxy"] != "http://100.64.0.1:7911" {
+	if body["proxy"] != "http://192.0.2.10:7911" {
 		t.Fatalf("proxy = %v", body["proxy"])
 	}
 }
