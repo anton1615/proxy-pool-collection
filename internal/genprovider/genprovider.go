@@ -71,7 +71,7 @@ func Defaults() Options {
 		GPCfg:   "/var/lib/vpngate-hub/publish/hub-gpcfg.json",
 		OVPN:    "ovpn-template.json",
 		LogSink: func(s string) { fmt.Fprintln(os.Stderr, s) },
-		HTTP:    &http.Client{Timeout: 15 * time.Second},
+		HTTP:    &http.Client{Timeout: 60 * time.Second}, // a hub reload on a busy host takes tens of seconds
 	}
 }
 
@@ -259,7 +259,7 @@ func writeBlock(b *strings.Builder, name, text string) {
 // never fail the unit (exit 0 parity).
 func Generate(opt Options) error {
 	if opt.HTTP == nil {
-		opt.HTTP = &http.Client{Timeout: 15 * time.Second}
+		opt.HTTP = &http.Client{Timeout: 60 * time.Second} // a hub reload on a busy host takes tens of seconds
 	}
 	nodes, err := loadClean(opt.Source)
 	if err != nil {
