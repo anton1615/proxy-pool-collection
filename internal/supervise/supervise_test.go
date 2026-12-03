@@ -42,3 +42,19 @@ func TestStopKillsProcessGroup(t *testing.T) {
 		t.Fatalf("exit=%d want a signal death code", p.ExitCode())
 	}
 }
+
+func TestDoneClosesWhenWaitRuns(t *testing.T) {
+	p, err := Start(Spec{Name: "exit3", Args: []string{"/bin/sh", "-c", "exit 3"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = p.Wait() }()
+	select {
+	case <-p.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Done did not close")
+	}
+	if p.ExitCode() != 3 {
+		t.Fatalf("exit=%d", p.ExitCode())
+	}
+}

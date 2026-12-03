@@ -127,3 +127,21 @@ func contains(s, sub string) bool {
 }
 
 var _ = store.FoxySchema
+
+func TestSpawnReapsExitedBackend(t *testing.T) {
+	p := newTestPool(t)
+	p.opt.FoxyBin = "/bin/true"
+	in := &Instance{UID: "reap", Tokens: []string{"tok"}, PublicPort: 20001, InternalPort: 30001}
+	p.mu.Lock()
+	ok := p.spawnLocked(in, in.Tokens, "test")
+	backend := in.backend
+	p.mu.Unlock()
+	if ok {
+		t.Fatal("a backend that exits cannot be ready")
+	}
+	select {
+	case <-backend.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("Done never closed: child was not reaped")
+	}
+}

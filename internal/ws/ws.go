@@ -18,34 +18,33 @@ import (
 
 // Options mirrors the Python env knobs.
 type Options struct {
-	Base        string
-	StatePath   string
-	Inbox       string
-	AccDir      string
-	Serverlist  string
-	Template    string
-	LogDir      string
-	ConfDir     string
-	FrontBase   int
-	InnerBase   int
-	APIPort     int
-	BindHost    string
-	PublicHost  string
-	UIToken     string
-	WSAPI       string
-	WSPort      int
-	WSProto     string
-	OpenVPN     string
-	APIPerNode  int
-	Poll        time.Duration
-	QuotaSoft   float64
-	QuotaProbe  float64
-	ProbeGap    time.Duration
-	KillResp    time.Duration
-	KillReq     time.Duration
-	UIPrefixMax int
-	SlotOffset  int
-	TunBase     int
+	Base       string
+	StatePath  string
+	Inbox      string
+	AccDir     string
+	Serverlist string
+	Template   string
+	LogDir     string
+	ConfDir    string
+	FrontBase  int
+	InnerBase  int
+	APIPort    int
+	BindHost   string
+	PublicHost string
+	UIToken    string
+	WSAPI      string
+	WSPort     int
+	WSProto    string
+	OpenVPN    string
+	APIPerNode int
+	Poll       time.Duration
+	QuotaSoft  float64
+	QuotaProbe float64
+	ProbeGap   time.Duration
+	KillResp   time.Duration
+	KillReq    time.Duration
+	SlotOffset int
+	TunBase    int
 	// StartTunnel is a test seam; nil runs the real OpenVPN + inner SOCKS.
 	StartTunnel func(*Tunnel) bool
 }

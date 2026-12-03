@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -22,13 +23,13 @@ type Spec struct {
 
 // Proc is a started child.
 type Proc struct {
-	name    string
-	cmd     *exec.Cmd
-	log     *os.File
-	started time.Time
-	waited  bool
-	err     error
-	done    chan struct{}
+	name     string
+	cmd      *exec.Cmd
+	log      *os.File
+	started  time.Time
+	waitOnce sync.Once
+	err      error
+	done     chan struct{}
 }
 
 // Start launches the child with Setpgid so Stop can signal the whole group.
@@ -62,12 +63,13 @@ func (p *Proc) PID() int {
 
 // Wait blocks until the child exits and records the exit status.
 func (p *Proc) Wait() error {
-	if p == nil || p.cmd == nil || p.waited {
-		return p.err
+	if p == nil || p.cmd == nil {
+		return nil
 	}
-	p.err = p.cmd.Wait()
-	p.waited = true
-	close(p.done)
+	p.waitOnce.Do(func() {
+		p.err = p.cmd.Wait()
+		close(p.done)
+	})
 	return p.err
 }
 
@@ -107,8 +109,13 @@ func cleanStop(err error) error {
 
 // Stop signals the process group with SIGTERM, waits up to grace, then SIGKILLs.
 func (p *Proc) Stop(grace time.Duration) error {
-	if p == nil || p.cmd == nil || p.cmd.Process == nil || p.waited {
+	if p == nil || p.cmd == nil || p.cmd.Process == nil {
 		return nil
+	}
+	select {
+	case <-p.done:
+		return nil
+	default:
 	}
 	pid := p.cmd.Process.Pid
 	_ = syscall.Kill(-pid, syscall.SIGTERM)

@@ -90,11 +90,11 @@ func (s *Server) realStartTunnel(t *Tunnel) bool {
 	for time.Now().Before(deadline) {
 		time.Sleep(time.Second)
 		txt := readFileString(t.LogPath)
-		if contains(txt, "Initialization Sequence Completed") {
+		if strings.Contains(txt, "Initialization Sequence Completed") {
 			t.up.Store(true)
 			break
 		}
-		if contains(txt, "AUTH_FAILED") {
+		if strings.Contains(txt, "AUTH_FAILED") {
 			t.lastErr = "AUTH_FAILED"
 			break
 		}
@@ -102,9 +102,9 @@ func (s *Server) realStartTunnel(t *Tunnel) bool {
 		case <-proc.Done():
 			time.Sleep(500 * time.Millisecond)
 			txt = readFileString(t.LogPath)
-			if contains(txt, "AUTH_FAILED") {
+			if strings.Contains(txt, "AUTH_FAILED") {
 				t.lastErr = "AUTH_FAILED"
-			} else if contains(txt, "Initialization Sequence Completed") {
+			} else if strings.Contains(txt, "Initialization Sequence Completed") {
 				t.up.Store(true)
 			} else {
 				t.lastErr = "tunnel failed"
@@ -136,8 +136,6 @@ func readFileString(path string) string {
 	}
 	return string(data)
 }
-
-func contains(s, sub string) bool { return strings.Contains(s, sub) }
 
 // writeOvpn builds the serve config: server-supplied base plus free node IP.
 func (s *Server) writeOvpn(slot int, nodeIP string) (string, error) {

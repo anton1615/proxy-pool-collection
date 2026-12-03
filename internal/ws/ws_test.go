@@ -434,3 +434,19 @@ func TestInboxRejectsIncomplete(t *testing.T) {
 		t.Fatal("rejected file not quarantined")
 	}
 }
+
+func TestEmptyPoolKeepsReservation(t *testing.T) {
+	srv, _ := testServer(t)
+	h := srv.Handler()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/register?uid=empty&country=US", nil))
+	if rec.Code != 500 || !strings.Contains(rec.Body.String(), "account pool empty") {
+		t.Fatalf("register=%d %s", rec.Code, rec.Body)
+	}
+	srv.mu.Lock()
+	meta := srv.st.Nodes["empty"]
+	srv.mu.Unlock()
+	if meta == nil || meta.PublicPort != srv.opt.FrontBase {
+		t.Fatalf("reservation lost: %+v", meta)
+	}
+}

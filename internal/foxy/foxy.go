@@ -415,6 +415,7 @@ func (p *Pool) spawnLocked(in *Instance, tokens []string, why string) bool {
 		logFile.Close()
 		return false
 	}
+	go func() { _ = proc.Wait() }()
 	in.Why = why
 	in.backend = proc
 	p.events.Emit("spawn", map[string]any{"uid": in.UID, "why": why,

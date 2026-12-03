@@ -241,7 +241,8 @@ func (s *Server) ensureNode(uid string, node *Node) (*NodeMeta, string) {
 	}
 	s.saveLocked()
 	if len(batch) == 0 {
-		delete(s.st.Nodes, uid)
+		// Python keeps the reserved uid/port and only fails the request; the
+		// next poll retries once accounts land.
 		s.saveLocked()
 		s.mu.Unlock()
 		return nil, "account pool empty (wait for register to push accounts)"
