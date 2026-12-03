@@ -18,7 +18,9 @@ import (
 	"github.com/anton1615/proxy-pool-collection/internal/foxy"
 	"github.com/anton1615/proxy-pool-collection/internal/foxyclient"
 	"github.com/anton1615/proxy-pool-collection/internal/genprovider"
+	"github.com/anton1615/proxy-pool-collection/internal/mockfoxy"
 	"github.com/anton1615/proxy-pool-collection/internal/mockup"
+	"github.com/anton1615/proxy-pool-collection/internal/parity"
 	"github.com/anton1615/proxy-pool-collection/internal/register"
 	"github.com/anton1615/proxy-pool-collection/internal/sanitize"
 	"github.com/anton1615/proxy-pool-collection/internal/urn"
@@ -80,6 +82,17 @@ func main() {
 		runGenProvider(os.Args[2:])
 	case "webui":
 		runWebui(os.Args[2:])
+	case "mock-foxy-backend":
+		fs := flag.NewFlagSet("mock-foxy-backend", flag.ExitOnError)
+		listen := fs.String("listen", "127.0.0.1:0", "SOCKS listen address")
+		status := fs.String("status-file", "", "status JSON path")
+		fs.Parse(os.Args[2:])
+		if err := mockfoxy.Run(*listen, *status); err != nil {
+			fmt.Fprintln(os.Stderr, "mock-foxy-backend:", err)
+			os.Exit(1)
+		}
+	case "parity":
+		runParity(os.Args[2:])
 	case "mock-upstream":
 		port := 8080
 		if len(os.Args) > 2 {
@@ -169,6 +182,45 @@ func runGenProvider(args []string) {
 	fs.Parse(args)
 	// Always exit 0: a failed hook must not mark the hub unit failed.
 	_ = genprovider.Generate(opt)
+}
+
+func runParity(args []string) {
+	fs := flag.NewFlagSet("parity", flag.ExitOnError)
+	a := fs.String("a", "", "surface A base URL")
+	b := fs.String("b", "", "surface B base URL")
+	var raw []string
+	fs.Func("case", "route to compare: \"[METHOD] /path\" (repeatable)", func(v string) error {
+		raw = append(raw, v)
+		return nil
+	})
+	mask := fs.String("mask", "updated_at,ts,serverlist_age,pid,port,public_port", "JSON keys to ignore")
+	fs.Parse(args)
+	if *a == "" || *b == "" || len(raw) == 0 {
+		fmt.Fprintln(os.Stderr, "parity: --a, --b and at least one --case required")
+		os.Exit(2)
+	}
+	var cases []parity.Case
+	for _, r := range raw {
+		c, err := parity.ParseCase(r)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "parity:", err)
+			os.Exit(2)
+		}
+		cases = append(cases, c)
+	}
+	diffs, err := parity.Compare(context.Background(), *a, *b, cases, parity.Options{Mask: strings.Split(*mask, ",")})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "parity:", err)
+		os.Exit(1)
+	}
+	for _, d := range diffs {
+		out, _ := json.MarshalIndent(d, "", " ")
+		fmt.Println(string(out))
+	}
+	if len(diffs) > 0 {
+		os.Exit(1)
+	}
+	fmt.Printf("parity: %d case(s) identical\n", len(cases))
 }
 
 func runURN(args []string) {
@@ -399,5 +451,5 @@ func envFloat(key string, def float64) float64 {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: ppc <command>")
-	fmt.Fprintln(os.Stderr, "commands: foxy, foxy-probe, foxy-backend, urn, urn-hub, urn-speed, rotate-urn, ws, register, gen-provider, webui, mock-upstream [port], sanitize [root], version")
+	fmt.Fprintln(os.Stderr, "commands: foxy, foxy-probe, foxy-backend, urn, urn-hub, urn-speed, rotate-urn, ws, register, gen-provider, vpngate-hub, vpngate-speed, webui, mock-foxy-backend, parity, mock-upstream [port], sanitize [root], version")
 }
