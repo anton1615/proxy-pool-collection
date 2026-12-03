@@ -54,7 +54,7 @@ expire() { # a lease nobody renewed rolls its role back to Python
     lease=$(sed -n 's/^lease=//p' "$f")
     if [ -n "$(mode "$name")" ] && [ -n "$lease" ] && [ "$(date +%s)" -gt "$lease" ]; then
       echo "$(date -u +%FT%TZ) lease expired: $name back to python"
-      "$SWITCH" to-py "$name" --no-pass --reason lease-expired
+      "$SWITCH" to-py "$name" --no-pass --lock-wait 5 --reason lease-expired
     fi
   done
 }

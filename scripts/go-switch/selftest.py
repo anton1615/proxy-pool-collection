@@ -7,6 +7,7 @@ the handover and each rollback the way back.
 
     python3 scripts/go-switch/selftest.py
 """
+import fcntl
 import json
 import os
 import pathlib
@@ -212,6 +213,14 @@ def scenarios(tmp, root, logs, state):
     wait_for(lambda: on("beta", "py") and not (root / "mode" / "beta").exists(), timeout=40, what="beta lease rollback")
     check("expired lease rolled beta back to Python", on("beta", "py") and not running(r"fakeunit\.py go beta"))
     check("supervisor said so", "lease expired: beta" in sup_log(), sup_log()[-300:])
+
+    # The supervisor's own to-py hook must give up on a role another switch is working on, not block the loop.
+    with open(root / "alpha.lock", "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        t0 = time.time()
+        out = sw("to-py", "alpha", "--no-pass", "--lock-wait", "2", expect=1)
+        took = time.time() - t0
+    check("--lock-wait gives up instead of blocking", took < 6 and "another switch is running" in out, out[-200:])
 
     print("-- hold")
     (root / "mode" / "gamma").write_text(f"hold\nlease={int(time.time()) + 600}\n")

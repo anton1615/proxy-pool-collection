@@ -281,7 +281,7 @@ def is_sleep(pid):
     return bool(argv) and os.path.basename(argv[0]) == "sleep"
 
 
-def stop_unit(name, kind):
+def stop_unit(name, kind, max_wait=None):
     """Stop a role's unit and the children it leaves behind. Returns (survivors, ports still listening).
 
     A draining role is a loop around one round: only the loop stops, the round may finish first.
@@ -292,7 +292,8 @@ def stop_unit(name, kind):
     if mains and r.get("drain"):
         stop_pids(mains, 20)
         # A round may finish; a sleep between rounds would only make the switch wait.
-        wait_gone([p for p, _ in kids if not is_sleep(p)], r.get("drain_wait", 900))
+        wait_gone([p for p, _ in kids if not is_sleep(p)],
+                  min(r.get("drain_wait", 900), max_wait) if max_wait else r.get("drain_wait", 900))
     left = stop_pids(mains, r.get("term", 30))
     left += stop_pids([p for p, t in kids if t and start_ticks(p) == t], 15)
     ports = set(r.get("ports") or [])
@@ -472,21 +473,21 @@ def to_go(name, lease=DEFAULT_LEASE, trial=""):
         return switch_to_go(name, lease, trial)
 
 
-def to_py(name, restore=False, do_pass=True, reason=""):
+def to_py(name, restore=False, do_pass=True, reason="", lock_timeout=120):
     """Go -> Python for one role. Returns (ok, why-not)."""
-    with role_lock(name):
+    with role_lock(name, lock_timeout):
         return switch_to_py(name, restore, do_pass, reason)
 
 
 def switch_to_go(name, lease, trial):
     r = role(name)
-    lease = lease or DEFAULT_LEASE
+    lease = DEFAULT_LEASE if lease is None else lease  # 0 means no expiry
     if unit_pids(name, "go"):
         raise SwitchError(f"{name}: Go unit already running")
     write_mode(name, HOLD, lease, trial)
     ctx = {"since": 0, "log_off": 0, "round_seen": False}
     try:
-        left, busy = stop_unit(name, "py")
+        left, busy = stop_unit(name, "py", max_wait=lease)
         if left or busy:
             raise SwitchError(f"Python unit still holds {left or busy}")
         snap = snapshot(name)
@@ -950,6 +951,7 @@ def main():
     p.add_argument("--restore", action="store_true", help="also put the newest snapshot back")
     p.add_argument("--no-pass", action="store_true", help="supervisor hook: skip its pass, the next loop pass restarts Python")
     p.add_argument("--reason", default="")
+    p.add_argument("--lock-wait", type=int, default=120, help="seconds to wait for a running switch, then give up")
     p.set_defaults(fn=cmd_to_py)
     p = sub.add_parser("trial")
     p.add_argument("--roles", required=True, help="comma separated")
@@ -1014,7 +1016,8 @@ def cmd_to_py(args):
              if args.role == "all" else [args.role])
     ok = True
     for name in names:
-        good, why = to_py(name, args.restore, do_pass=not args.no_pass, reason=args.reason)
+        good, why = to_py(name, args.restore, do_pass=not args.no_pass, reason=args.reason,
+                          lock_timeout=args.lock_wait)
         print(f"{name}: {why if good else 'PROBLEM, ' + why}", flush=True)
         ok &= good
     return ok
