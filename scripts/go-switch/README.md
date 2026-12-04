@@ -44,7 +44,8 @@ ppc-switch install --ppc ppc.gz --sha SHA256 --supervisor poolsvc-sup.sh
 ```
 
 Roles: `webui`, `shared-mihomo-reg`, `shared-mihomo-gen`, `vpngate-hub`,
-`vpngate-speed`, `urn-hub`, `urn-speed`, `windscribe`, `urn-pool`, `ipp`.
+`vpngate-speed`, `urn-hub`, `urn-speed`, `windscribe`, `urn-pool`, `ipp`,
+`adguard-pool`.
 
 ## What a trial watches
 

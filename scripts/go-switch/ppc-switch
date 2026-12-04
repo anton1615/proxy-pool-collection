@@ -47,7 +47,7 @@ ORIG_SUP_SHA = "f90882b2e7c9588feb8e94ea72b3d5065e17b02db600d2a0b8baae2067bf0fa7
 HOLD, GO = "hold", "go"          # hold: a switch is half done, the supervisor starts nothing
 DEFAULT_LEASE, LEASE = 3600, 600
 ROLE_ORDER = ["webui", "shared-mihomo-reg", "shared-mihomo-gen", "vpngate-hub", "vpngate-speed",
-              "urn-hub", "urn-speed", "windscribe", "urn-pool", "ipp"]
+              "urn-hub", "urn-speed", "windscribe", "urn-pool", "ipp", "adguard-pool"]
 PANIC = re.compile(r"panic: |fatal error: |FATAL |Traceback \(most recent call last\)")
 DETERMINISTIC = ("socks", "ws", "register", "webui", "http")
 
@@ -55,6 +55,7 @@ DETERMINISTIC = ("socks", "ws", "register", "webui", "http")
 # advertise it. The committed default keeps this file free of private addresses.
 TAIL = os.environ.get("PPC_TAIL", "127.0.0.1")
 IPP, URN, WS = "/tmp/pools/ipp", "/tmp/pools/urn-pool", "/tmp/pools/windscribe-pool"
+AG = "/home/sprite/services/adguard-pool"
 SM = "/home/sprite/services/shared-mihomo"
 REPO = "/home/sprite/proxy-pool-collection"
 PY, BASH = r"python[0-9.]*$", r"^bash$"
@@ -142,6 +143,16 @@ def default_roles():
                  "--api-port", "8080", "--ui-token", foxy_tok and foxy_tok.group(1)],
             health=f"http://127.0.0.1:8080/{foxy_tok and foxy_tok.group(1)}/status", ports=[8080], grace=180,
             state=[f"{IPP}/db.sqlite"], probe="socks"),
+
+        # The relays bind the tailnet address, not loopback: probe_host is where the socks probe dials.
+        "adguard-pool": dict(
+            py=r"adguardpool\.py", py_exe=PY, py_has="adguardpool.py",
+            go=r"ppc adguard$", cwd=AG,
+            env={"AG_LEDGER": f"{AG}/accounts.jsonl", "AG_NODES": f"{AG}/nodes.txt", "AG_STATE": f"{AG}/state.json",
+                 "AG_BIND_HOST": TAIL, "AG_PUBLIC_HOST": TAIL},
+            cmd=["setpriv", f"--reuid={sprite.pw_uid}", f"--regid={sprite.pw_gid}", "--init-groups", PPC, "adguard"],
+            health=f"http://{TAIL}:8098/status", ports=[8098], grace=60,
+            state=[f"{AG}/state.json"], probe="socks", probe_host=TAIL),
     }
 
 
@@ -615,9 +626,10 @@ def probe(name, ctx, unit):
             return False, "no live client in status"
         proxies = {"socks": ["socks5h"], "ws": ["socks5h", "http"], "register": ["http"]}[kind]
         for scheme in proxies:
-            ok, code = curl(f"{scheme}://127.0.0.1:{port}")
+            host = r.get("probe_host", "127.0.0.1")
+            ok, code = curl(f"{scheme}://{host}:{port}")
             if not ok:
-                return False, f"{scheme}://127.0.0.1:{port} -> {code}"
+                return False, f"{scheme}://{host}:{port} -> {code}"
         return True, f"port {port}"
     if kind == "http":
         code = http(r["probe_url"])[0]
