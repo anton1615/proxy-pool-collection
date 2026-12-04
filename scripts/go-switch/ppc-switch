@@ -136,7 +136,7 @@ def default_roles():
             py=r"wrapper\.py.*api-port 8080", py_exe=PY, py_has="wrapper.py",
             go=r"ppc foxy --pool", cwd=IPP, env=kill,
             cmd=[PPC, "foxy", "--pool", "pool.txt", "--auth-dir", "auth", "--pool-dir", "pools", "--db", "db.sqlite",
-                 "--foxyvpn", f"{IPP}/.venv313/bin/foxyvpn", "--api-host", "0.0.0.0", "--bind-host", "0.0.0.0",
+                 "--go-backend", "--api-host", "0.0.0.0", "--bind-host", "0.0.0.0",
                  "--api-port", "8080", "--ui-token", foxy_tok and foxy_tok.group(1)],
             health=f"http://127.0.0.1:8080/{foxy_tok and foxy_tok.group(1)}/status", ports=[8080], grace=180,
             state=[f"{IPP}/db.sqlite"], probe="socks"),
