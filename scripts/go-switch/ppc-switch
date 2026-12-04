@@ -51,7 +51,9 @@ ROLE_ORDER = ["webui", "shared-mihomo-reg", "shared-mihomo-gen", "vpngate-hub", 
 PANIC = re.compile(r"panic: |fatal error: |FATAL |Traceback \(most recent call last\)")
 DETERMINISTIC = ("socks", "ws", "register", "webui", "http")
 
-TAIL = "100.74.116.53"
+# Tailnet address of the pool host; export PPC_TAIL before switching roles that
+# advertise it. The committed default keeps this file free of private addresses.
+TAIL = os.environ.get("PPC_TAIL", "127.0.0.1")
 IPP, URN, WS = "/tmp/pools/ipp", "/tmp/pools/urn-pool", "/tmp/pools/windscribe-pool"
 SM = "/home/sprite/services/shared-mihomo"
 REPO = "/home/sprite/proxy-pool-collection"
