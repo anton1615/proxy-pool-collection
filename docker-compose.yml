@@ -1,0 +1,42 @@
+# One-command demo for proxy-pool-collection.
+#   docker compose up        -> http://127.0.0.1:8787/ (five tabs, mock data)
+#   docker compose down
+#
+# This is demo/dev only: the five upstreams are a single stdlib mock, no real
+# pool accounts, VPN tunnels or mihomo are involved. The shell is an
+# UNAUTHENTICATED reverse proxy, so the port is published on loopback only.
+# Never change the publish to a bare "8787:8787" on an untrusted network.
+#
+# Build the static binary first: CGO_ENABLED=0 go build -trimpath -o dist/ppc ./cmd/ppc
+# Both services run that binary from a read-only bind mount of this checkout.
+# PPC_CONFIG points at the example config that is already inside the mount.
+# Do NOT add a second single-file volume under /app (e.g. mapping the host
+# example config to /app/docker/config.json): `.:/app:ro` makes /app read-only,
+# so Docker cannot create the nested mountpoint and container init fails with
+# "error mounting ... read-only file system". Reference an in-mount file via
+# PPC_CONFIG instead. `docker compose config -q` will NOT catch this.
+# Edit docker/config.example.json (or mount your own file OUTSIDE /app and
+# repoint PPC_CONFIG) to point the shell at real pools.
+
+services:
+  webui:
+    image: debian:bookworm-slim
+    working_dir: /app
+    command: ./dist/ppc webui
+    environment:
+      PPC_CONFIG: /app/docker/config.example.json
+    volumes:
+      - .:/app:ro
+    ports:
+      - "127.0.0.1:8787:8787"
+    depends_on:
+      - mock
+
+  mock:
+    image: debian:bookworm-slim
+    working_dir: /app
+    command: ./dist/ppc mock-upstream 8080
+    volumes:
+      - .:/app:ro
+    expose:
+      - "8080"

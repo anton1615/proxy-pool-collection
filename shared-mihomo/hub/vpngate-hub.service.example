@@ -1,0 +1,12 @@
+[Unit]
+Description=official-only VPNGate node hub (one round)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=proxy
+EnvironmentFile=/etc/vpngate-hub/config.env
+ExecStart=/usr/local/bin/ppc vpngate-hub --once
+
+[Install]
+WantedBy=multi-user.target
